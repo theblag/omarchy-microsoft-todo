@@ -34,6 +34,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -74,6 +75,9 @@ PREFS_PATH = STATE_DIR / "prefs.json"
 # doesn't re-read every list (Graph throttles quickly). Any edit clears it.
 SNAPSHOT_PATH = STATE_DIR / "snapshot.json"
 SNAPSHOT_TTL = 60
+# When the last edit happened, so a read that started earlier is never cached.
+EDITED_PATH = STATE_DIR / "edited"
+USER_FILES = (TOKEN_PATH, PREFS_PATH, SNAPSHOT_PATH, EDITED_PATH)
 
 TIMEOUT = 20
 MAX_RESPONSE = 4 * 1024 * 1024
@@ -106,6 +110,7 @@ def not_signed_in(message="Not signed in."):
 
 def _ensure_dir():
     STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(STATE_DIR, 0o700)  # also tighten a directory that already existed
 
 
 def _read_json(path):
@@ -116,24 +121,72 @@ def _read_json(path):
 
 
 def _write_private(path, data):
+    """Atomically write JSON readable only by this user (a fresh 0600 temp file)."""
     _ensure_dir()
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(data, f)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=STATE_DIR, prefix=f".{path.stem}-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 @contextlib.contextmanager
 def _locked():
-    """Serialize token refreshes between concurrent invocations."""
+    """Serialize changes to the state files between concurrent invocations.
+
+    Not re-entrant: never call a function that locks while holding it.
+    """
     _ensure_dir()
-    with open(STATE_DIR / ".lock", "w") as f:
+    fd = os.open(STATE_DIR / ".lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         yield
 
 
+def _forget_session_locked():
+    """Delete everything stored for the signed-in user. Call with the lock held."""
+    for path in USER_FILES:
+        path.unlink(missing_ok=True)
+    for leftover in STATE_DIR.glob(".*.tmp"):
+        leftover.unlink(missing_ok=True)
+
+
+def _signed_in_locked():
+    tok = _read_json(TOKEN_PATH)
+    return bool(tok and tok.get("refresh_token"))
+
+
+def _mark_edit():
+    with _locked():
+        SNAPSHOT_PATH.unlink(missing_ok=True)
+        if _signed_in_locked():
+            _write_private(EDITED_PATH, time.time())
+
+
+def _last_edit():
+    try:
+        return float(EDITED_PATH.read_text())
+    except (OSError, ValueError):
+        return 0.0
+
+
 # ---------------------------------------------------------------- http
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Microsoft's endpoints don't redirect API calls; refusing keeps the
+    Authorization header from being replayed to another host."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
 
 def _http(method, url, *, form=None, body=None, token=None, with_retry=False):
     """Return (status, parsed JSON or None). HTTP errors are returned, not raised.
@@ -152,7 +205,7 @@ def _http(method, url, *, form=None, body=None, token=None, with_retry=False):
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
-        resp = urllib.request.urlopen(req, timeout=TIMEOUT)
+        resp = _OPENER.open(req, timeout=TIMEOUT)
     except urllib.error.HTTPError as e:
         resp = e
     except (urllib.error.URLError, TimeoutError, OSError) as e:
@@ -161,6 +214,8 @@ def _http(method, url, *, form=None, body=None, token=None, with_retry=False):
         raw = resp.read(MAX_RESPONSE + 1)
         status = resp.status if hasattr(resp, "status") else resp.code
         retry_after = resp.headers.get("Retry-After") if resp.headers else None
+    if 300 <= status < 400:
+        raise Fail("redirect", "Microsoft answered with an unexpected redirect; not following it.")
     if len(raw) > MAX_RESPONSE:
         raise Fail("too_large", "Response from Microsoft was too large.")
     try:
@@ -178,17 +233,32 @@ def _http(method, url, *, form=None, body=None, token=None, with_retry=False):
 
 def _graph(method, path, body=None):
     url = path if path.startswith(GRAPH + "/") else GRAPH + path
-    if method != "GET":
-        SNAPSHOT_PATH.unlink(missing_ok=True)
-    for attempt in range(4):
-        status, data, retry_after = _http(method, url, body=body, token=access_token(), with_retry=True)
-        # Throttled or briefly unavailable: wait as asked (capped) and retry.
-        if status not in (429, 503, 504) or attempt == 3:
+    editing = method != "GET"
+    if editing:
+        _mark_edit()
+    try:
+        attempt, token_retried = 0, False
+        while True:
+            status, data, retry_after = _http(method, url, body=body, token=access_token(), with_retry=True)
+            if status == 401 and not token_retried:
+                # The access token was rejected early (e.g. revoked): get a new one.
+                token_retried = True
+                _expire_access_token()
+                continue
+            # Throttled or briefly unavailable: wait as asked (capped) and retry.
+            if status in (429, 503, 504) and attempt < 3:
+                attempt += 1
+                time.sleep(min(retry_after or 2 * attempt, 10))
+                continue
             break
-        time.sleep(min(retry_after or 2 * (attempt + 1), 10))
+    finally:
+        if editing:
+            _mark_edit()  # again once it has landed, so reads begun meanwhile aren't cached
     if status == 429:
         raise Fail("throttled", "Microsoft is limiting requests right now. Try again in a minute.")
     if status == 401:
+        with _locked():
+            _forget_session_locked()
         raise not_signed_in("Your Microsoft session expired. Sign in again.")
     if status >= 400:
         err = (data or {}).get("error", {}) if isinstance(data, dict) else {}
@@ -227,6 +297,14 @@ def _store_tokens(result, previous=None):
     return tok
 
 
+def _expire_access_token():
+    with _locked():
+        tok = _read_json(TOKEN_PATH)
+        if tok:
+            tok["expires_at"] = 0
+            _write_private(TOKEN_PATH, tok)
+
+
 def access_token():
     with _locked():
         tok = _read_json(TOKEN_PATH)
@@ -243,7 +321,7 @@ def access_token():
         if status >= 400 or not result or "access_token" not in result:
             err = (result or {}).get("error")
             if err in ("invalid_grant", "interaction_required", "invalid_client"):
-                TOKEN_PATH.unlink(missing_ok=True)
+                _forget_session_locked()
                 raise not_signed_in("Your Microsoft session expired. Sign in again.")
             raise Fail("auth", (result or {}).get("error_description") or "Token refresh failed.")
         return _store_tokens(result, tok)["access_token"]
@@ -285,7 +363,11 @@ def cmd_login(_args):
         })
         if result and "access_token" in result:
             with _locked():
+                before = (_read_json(TOKEN_PATH) or {}).get("account") or {}
                 account = _store_tokens(result)["account"]
+                if before.get("username") != account.get("username"):
+                    for path in (PREFS_PATH, SNAPSHOT_PATH, EDITED_PATH):
+                        path.unlink(missing_ok=True)
             if tty:
                 print(f"Signed in as {account.get('username')}")
             else:
@@ -304,8 +386,10 @@ def cmd_login(_args):
 
 
 def cmd_logout(_args):
-    for path in (TOKEN_PATH, PREFS_PATH, SNAPSHOT_PATH):
-        path.unlink(missing_ok=True)
+    # The lock waits out a token refresh in progress, which would otherwise
+    # write token.json again after it was deleted.
+    with _locked():
+        _forget_session_locked()
     _emit({"ok": True})
 
 
@@ -443,12 +527,16 @@ def _all_open_tasks(lists, fresh):
     ids = [l["id"] for l in lists]
     snap = _read_json(SNAPSHOT_PATH)
     if (not fresh and snap and snap.get("lists") == ids
+            and snap.get("at", 0) > _last_edit()
             and 0 <= time.time() - snap.get("at", 0) < SNAPSHOT_TTL):
         return snap.get("tasks") or []
+    started = time.time()
     access_token()  # refresh once up front, not in every thread
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         tasks = [t for chunk in pool.map(_open_tasks, lists) for t in chunk]
-    _write_private(SNAPSHOT_PATH, {"at": time.time(), "lists": ids, "tasks": tasks})
+    with _locked():
+        if _signed_in_locked() and _last_edit() < started:
+            _write_private(SNAPSHOT_PATH, {"at": started, "lists": ids, "tasks": tasks})
     return tasks
 
 
@@ -470,7 +558,9 @@ def cmd_tasks(args):
         or next((l for l in lists if l["default"]), None) \
         or (lists[0] if lists else None)
     if chosen and args.list and prefs.get("list") != chosen["id"]:
-        _write_private(PREFS_PATH, {**prefs, "list": chosen["id"]})
+        with _locked():
+            if _signed_in_locked():
+                _write_private(PREFS_PATH, {**prefs, "list": chosen["id"]})
 
     today = dt.date.today().isoformat()
     tasks = []
