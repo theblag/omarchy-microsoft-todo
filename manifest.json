@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.theblag.ms-todo",
+  "name": "Microsoft To Do",
+  "version": "0.1.0",
+  "author": "Aditya A",
+  "license": "MIT",
+  "description": "Your Microsoft To Do tasks in the bar: tick them off, star them, add new ones and switch lists. Works with personal, work and school accounts.",
+  "homepage": "https://github.com/theblag/omarchy-ms-todo",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Microsoft To Do",
+    "description": "Tasks from Microsoft To Do, with a badge for what's due",
+    "category": "Productivity",
+    "aliases": [
+      "todo",
+      "tasks",
+      "microsoft",
+      "outlook"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "badge": "due",
+      "interval": 300
+    },
+    "schema": [
+      {
+        "key": "badge",
+        "type": "string",
+        "label": "Badge counts: due (due today or overdue), all (open tasks) or none",
+        "defaultValue": "due"
+      },
+      {
+        "key": "interval",
+        "type": "integer",
+        "label": "Check for changes every (seconds, 0 = only when the panel opens)",
+        "min": 0,
+        "max": 3600,
+        "defaultValue": 300
+      }
+    ]
+  }
+}

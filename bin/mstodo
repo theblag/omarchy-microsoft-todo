@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+"""Microsoft To Do backend for the Omarchy plugin (standard library only).
+
+Every user signs in with their own Microsoft account (personal or work/school)
+through the OAuth device code flow. Tokens are stored per user in
+$XDG_STATE_HOME/mstodo/token.json (mode 0600), never in the plugin folder.
+
+Commands print JSON on stdout. Exit code 0 means success, 2 means "not signed
+in", 1 anything else (with {"error": ..., "message": ...} on stdout).
+
+  mstodo status
+  mstodo login                      device code sign-in (JSON lines, or text on a tty)
+  mstodo logout
+  mstodo lists
+  mstodo tasks [--list ID]          open tasks in a list or smart view (remembered)
+                                    smart views: smart:today, smart:important, smart:planned
+  mstodo add --list ID --title T [--due YYYY-MM-DD] [--reminder YYYY-MM-DDTHH:MM] [--important]
+  mstodo update --list ID --task ID [--title T] [--due DATE|none] [--reminder DATETIME|none]
+  mstodo complete --list ID --task ID [--undo]
+  mstodo important --list ID --task ID [--off]
+  mstodo delete --list ID --task ID
+
+Dates and times on the command line and in the output are in local time;
+Microsoft stores them in UTC (a due date is local midnight, in UTC).
+"""
+
+import argparse
+import base64
+import concurrent.futures
+import contextlib
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+
+def _config():
+    """Optional ~/.config/mstodo/config.json: {"clientId": ..., "tenant": ...}."""
+    base = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
+    try:
+        data = json.loads((Path(base) / "mstodo" / "config.json").read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _setting(env, key, default, pattern):
+    value = str(os.environ.get(env) or _config().get(key) or default).strip()
+    return value if re.match(pattern, value) else default
+
+
+# A public client ID: it names the app, not a user, and has no secret. Anyone
+# can use their own app registration instead (see the README).
+CLIENT_ID = _setting("MSTODO_CLIENT_ID", "clientId", "72ddf7c4-42d1-44c5-bc2a-49b6d3dd7c45",
+                     r"^[0-9a-fA-F-]{36}$")
+# "common" accepts personal Microsoft accounts and work/school accounts.
+TENANT = _setting("MSTODO_TENANT", "tenant", "common", r"^[A-Za-z0-9.-]{1,64}$")
+LOGIN = f"https://login.microsoftonline.com/{TENANT}/oauth2/v2.0"
+SCOPES = "openid profile offline_access Tasks.ReadWrite"
+GRAPH = "https://graph.microsoft.com/v1.0"
+PERSONAL_TENANT = "9188040d-6c67-4c5b-b112-36a304b66dad"
+
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "mstodo"
+TOKEN_PATH = STATE_DIR / "token.json"
+PREFS_PATH = STATE_DIR / "prefs.json"
+# Open tasks from every list, reused briefly so switching between smart views
+# doesn't re-read every list (Graph throttles quickly). Any edit clears it.
+SNAPSHOT_PATH = STATE_DIR / "snapshot.json"
+SNAPSHOT_TTL = 60
+
+TIMEOUT = 20
+MAX_RESPONSE = 4 * 1024 * 1024
+MAX_PAGES = 5
+MAX_TITLE = 400
+ID_RE = re.compile(r"^[A-Za-z0-9_\-=+/]{1,512}$")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+DATETIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$")
+
+# Views across all lists, like the To Do apps' smart lists. Graph has no My Day
+# (it isn't exposed), so "today" means due today or overdue.
+SMART = [
+    {"id": "smart:today", "name": "Today", "smart": True},
+    {"id": "smart:important", "name": "Important", "smart": True},
+    {"id": "smart:planned", "name": "Planned", "smart": True},
+]
+
+
+class Fail(Exception):
+    def __init__(self, code, message, exit_code=1):
+        super().__init__(message)
+        self.code, self.message, self.exit_code = code, message, exit_code
+
+
+def not_signed_in(message="Not signed in."):
+    return Fail("not_signed_in", message, 2)
+
+
+# ---------------------------------------------------------------- storage
+
+def _ensure_dir():
+    STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+
+def _read_json(path):
+    try:
+        return json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def _write_private(path, data):
+    _ensure_dir()
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+@contextlib.contextmanager
+def _locked():
+    """Serialize token refreshes between concurrent invocations."""
+    _ensure_dir()
+    with open(STATE_DIR / ".lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+# ---------------------------------------------------------------- http
+
+def _http(method, url, *, form=None, body=None, token=None, with_retry=False):
+    """Return (status, parsed JSON or None). HTTP errors are returned, not raised.
+
+    With with_retry, also return the Retry-After seconds (or None).
+    """
+    headers = {"Accept": "application/json"}
+    data = None
+    if form is not None:
+        data = urllib.parse.urlencode(form).encode()
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    elif body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        resp = urllib.request.urlopen(req, timeout=TIMEOUT)
+    except urllib.error.HTTPError as e:
+        resp = e
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise Fail("network", f"Could not reach Microsoft: {getattr(e, 'reason', e)}")
+    with resp:
+        raw = resp.read(MAX_RESPONSE + 1)
+        status = resp.status if hasattr(resp, "status") else resp.code
+        retry_after = resp.headers.get("Retry-After") if resp.headers else None
+    if len(raw) > MAX_RESPONSE:
+        raise Fail("too_large", "Response from Microsoft was too large.")
+    try:
+        data = json.loads(raw) if raw else None
+    except ValueError:
+        data = None
+    if not with_retry:
+        return status, data
+    try:
+        retry_after = int(retry_after) if retry_after else None
+    except ValueError:
+        retry_after = None
+    return status, data, retry_after
+
+
+def _graph(method, path, body=None):
+    url = path if path.startswith(GRAPH + "/") else GRAPH + path
+    if method != "GET":
+        SNAPSHOT_PATH.unlink(missing_ok=True)
+    for attempt in range(4):
+        status, data, retry_after = _http(method, url, body=body, token=access_token(), with_retry=True)
+        # Throttled or briefly unavailable: wait as asked (capped) and retry.
+        if status not in (429, 503, 504) or attempt == 3:
+            break
+        time.sleep(min(retry_after or 2 * (attempt + 1), 10))
+    if status == 429:
+        raise Fail("throttled", "Microsoft is limiting requests right now. Try again in a minute.")
+    if status == 401:
+        raise not_signed_in("Your Microsoft session expired. Sign in again.")
+    if status >= 400:
+        err = (data or {}).get("error", {}) if isinstance(data, dict) else {}
+        raise Fail("graph", f"Microsoft Graph error {status}: {err.get('message') or 'request failed'}")
+    return data
+
+
+# ---------------------------------------------------------------- auth
+
+def _claims(id_token):
+    try:
+        payload = id_token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload))
+    except (IndexError, ValueError, AttributeError):
+        return {}
+
+
+def _store_tokens(result, previous=None):
+    previous = previous or {}
+    claims = _claims(result.get("id_token", ""))
+    account = previous.get("account") or {}
+    if claims:
+        account = {
+            "username": claims.get("preferred_username") or claims.get("email") or "",
+            "name": claims.get("name") or "",
+            "personal": claims.get("tid") == PERSONAL_TENANT,
+        }
+    tok = {
+        "access_token": result["access_token"],
+        "refresh_token": result.get("refresh_token") or previous.get("refresh_token"),
+        "expires_at": int(time.time()) + int(result.get("expires_in", 3600)),
+        "account": account,
+    }
+    _write_private(TOKEN_PATH, tok)
+    return tok
+
+
+def access_token():
+    with _locked():
+        tok = _read_json(TOKEN_PATH)
+        if not tok or not tok.get("refresh_token"):
+            raise not_signed_in()
+        if tok.get("expires_at", 0) - 120 > time.time():
+            return tok["access_token"]
+        status, result = _http("POST", f"{LOGIN}/token", form={
+            "client_id": CLIENT_ID,
+            "grant_type": "refresh_token",
+            "refresh_token": tok["refresh_token"],
+            "scope": SCOPES,
+        })
+        if status >= 400 or not result or "access_token" not in result:
+            err = (result or {}).get("error")
+            if err in ("invalid_grant", "interaction_required", "invalid_client"):
+                TOKEN_PATH.unlink(missing_ok=True)
+                raise not_signed_in("Your Microsoft session expired. Sign in again.")
+            raise Fail("auth", (result or {}).get("error_description") or "Token refresh failed.")
+        return _store_tokens(result, tok)["access_token"]
+
+
+def _account():
+    tok = _read_json(TOKEN_PATH)
+    return tok.get("account") if tok and tok.get("refresh_token") else None
+
+
+def _web_url(account):
+    return "https://to-do.live.com/tasks/" if account and account.get("personal") else "https://to-do.office.com/tasks/"
+
+
+def _emit(obj):
+    print(json.dumps(obj), flush=True)
+
+
+def cmd_login(_args):
+    tty = sys.stdout.isatty()
+    status, flow = _http("POST", f"{LOGIN}/devicecode", form={"client_id": CLIENT_ID, "scope": SCOPES})
+    if status >= 400 or not flow or "device_code" not in flow:
+        raise Fail("auth", (flow or {}).get("error_description") or "Could not start sign-in.")
+
+    if tty:
+        print(flow.get("message") or f"Open {flow['verification_uri']} and enter {flow['user_code']}", flush=True)
+    else:
+        _emit({"event": "code", "userCode": flow["user_code"], "url": flow["verification_uri"],
+               "expiresIn": int(flow.get("expires_in", 900))})
+
+    interval = int(flow.get("interval", 5))
+    deadline = time.time() + int(flow.get("expires_in", 900))
+    while time.time() < deadline:
+        time.sleep(interval)
+        status, result = _http("POST", f"{LOGIN}/token", form={
+            "client_id": CLIENT_ID,
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            "device_code": flow["device_code"],
+        })
+        if result and "access_token" in result:
+            with _locked():
+                account = _store_tokens(result)["account"]
+            if tty:
+                print(f"Signed in as {account.get('username')}")
+            else:
+                _emit({"event": "done", "account": account})
+            return
+        err = (result or {}).get("error")
+        if err == "authorization_pending":
+            continue
+        if err == "slow_down":
+            interval += 5
+            continue
+        if err == "authorization_declined":
+            raise Fail("declined", "Sign-in was cancelled.")
+        raise Fail("auth", (result or {}).get("error_description") or "Sign-in failed.")
+    raise Fail("expired", "The sign-in code expired. Try again.")
+
+
+def cmd_logout(_args):
+    for path in (TOKEN_PATH, PREFS_PATH, SNAPSHOT_PATH):
+        path.unlink(missing_ok=True)
+    _emit({"ok": True})
+
+
+def cmd_status(_args):
+    account = _account()
+    _emit({"signedIn": account is not None, "account": account, "webUrl": _web_url(account)})
+
+
+# ---------------------------------------------------------------- to do
+
+def _clean(text, limit=MAX_TITLE):
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or "")).strip()
+    return text[:limit]
+
+
+def _check_id(value, what):
+    if not ID_RE.match(value or ""):
+        raise Fail("bad_input", f"Invalid {what} id.")
+    return urllib.parse.quote(value, safe="")
+
+
+def _paged(path):
+    items, url = [], path
+    for _ in range(MAX_PAGES):
+        data = _graph("GET", url) or {}
+        items.extend(data.get("value") or [])
+        url = data.get("@odata.nextLink")
+        if not url or not url.startswith(GRAPH + "/"):
+            break
+    return items
+
+
+def _lists():
+    out = []
+    for lst in _paged("/me/todo/lists?$top=100"):
+        if not ID_RE.match(lst.get("id") or ""):
+            continue
+        out.append({
+            "id": lst["id"],
+            "name": _clean(lst.get("displayName"), 120) or "Untitled",
+            "default": lst.get("wellknownListName") == "defaultList",
+        })
+    return out
+
+
+def _from_graph(value):
+    """Graph dateTimeTimeZone -> aware local datetime (or None)."""
+    if not value:
+        return None
+    try:
+        naive = dt.datetime.fromisoformat(str(value.get("dateTime") or "")[:19])
+    except ValueError:
+        return None
+    if str(value.get("timeZone") or "UTC").upper() in ("UTC", "ETC/UTC", "GMT"):
+        return naive.replace(tzinfo=dt.timezone.utc).astimezone()
+    return naive.astimezone()  # unknown zone name: read it as local time
+
+
+def _to_graph(local_naive):
+    """Local naive datetime -> Graph dateTimeTimeZone in UTC."""
+    utc = local_naive.astimezone().astimezone(dt.timezone.utc)
+    return {"dateTime": utc.strftime("%Y-%m-%dT%H:%M:%S"), "timeZone": "UTC"}
+
+
+def _due_body(value):
+    if value == "none":
+        return None
+    if not DATE_RE.match(value or ""):
+        raise Fail("bad_input", "Due date must be YYYY-MM-DD.")
+    try:
+        midnight = dt.datetime.fromisoformat(value + "T00:00")
+    except ValueError:
+        raise Fail("bad_input", "That due date doesn't exist.")
+    # Graph keeps only the date of a due date given in UTC, so name the local
+    # zone the way the To Do apps do; it then stores local midnight.
+    zone = _local_zone()
+    if zone:
+        return {"dateTime": midnight.strftime("%Y-%m-%dT%H:%M:%S"), "timeZone": zone}
+    return _to_graph(midnight)
+
+
+def _local_zone():
+    """The local IANA zone name (e.g. Asia/Kolkata), or None."""
+    name = os.environ.get("TZ", "").lstrip(":")
+    if not name:
+        try:
+            name = os.path.realpath("/etc/localtime").split("/zoneinfo/", 1)[1]
+        except (IndexError, OSError):
+            return None
+    return name if re.match(r"^[A-Za-z_]+(/[A-Za-z0-9_+\-]+){0,2}$", name) else None
+
+
+def _reminder_fields(value):
+    if value == "none":
+        return {"isReminderOn": False, "reminderDateTime": None}
+    if not DATETIME_RE.match(value or ""):
+        raise Fail("bad_input", "Reminder must be YYYY-MM-DDTHH:MM.")
+    try:
+        when = dt.datetime.fromisoformat(value)
+    except ValueError:
+        raise Fail("bad_input", "That reminder time doesn't exist.")
+    return {"isReminderOn": True, "reminderDateTime": _to_graph(when)}
+
+
+def _task(t):
+    due = _from_graph(t.get("dueDateTime"))
+    reminder = _from_graph(t.get("reminderDateTime")) if t.get("isReminderOn") else None
+    return {
+        "id": t["id"],
+        "title": _clean(t.get("title")) or "Untitled",
+        "important": t.get("importance") == "high",
+        "due": due.strftime("%Y-%m-%d") if due else None,
+        "reminder": reminder.strftime("%Y-%m-%dT%H:%M") if reminder else None,
+        "created": str(t.get("createdDateTime") or "")[:25],
+    }
+
+
+def cmd_lists(_args):
+    _emit({"lists": _lists()})
+
+
+def _open_tasks(lst):
+    path = (f"/me/todo/lists/{_check_id(lst['id'], 'list')}/tasks"
+            "?$top=100&$filter=" + urllib.parse.quote("status ne 'completed'"))
+    out = []
+    for t in _paged(path):
+        if ID_RE.match(t.get("id") or ""):
+            task = _task(t)
+            task["listId"], task["listName"] = lst["id"], lst["name"]
+            out.append(task)
+    return out
+
+
+def _all_open_tasks(lists, fresh):
+    ids = [l["id"] for l in lists]
+    snap = _read_json(SNAPSHOT_PATH)
+    if (not fresh and snap and snap.get("lists") == ids
+            and 0 <= time.time() - snap.get("at", 0) < SNAPSHOT_TTL):
+        return snap.get("tasks") or []
+    access_token()  # refresh once up front, not in every thread
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        tasks = [t for chunk in pool.map(_open_tasks, lists) for t in chunk]
+    _write_private(SNAPSHOT_PATH, {"at": time.time(), "lists": ids, "tasks": tasks})
+    return tasks
+
+
+def _smart_tasks(view, lists, today, fresh):
+    tasks = _all_open_tasks(lists, fresh)
+    if view == "smart:important":
+        return [t for t in tasks if t["important"]]
+    if view == "smart:planned":
+        return [t for t in tasks if t["due"]]
+    return [t for t in tasks if t["due"] and t["due"] <= today]
+
+
+def cmd_tasks(args):
+    lists = _lists()
+    views = SMART + lists
+    prefs = _read_json(PREFS_PATH) or {}
+    wanted = args.list or prefs.get("list")
+    chosen = next((v for v in views if v["id"] == wanted), None) \
+        or next((l for l in lists if l["default"]), None) \
+        or (lists[0] if lists else None)
+    if chosen and args.list and prefs.get("list") != chosen["id"]:
+        _write_private(PREFS_PATH, {**prefs, "list": chosen["id"]})
+
+    today = dt.date.today().isoformat()
+    tasks = []
+    if chosen and chosen.get("smart"):
+        tasks = _smart_tasks(chosen["id"], lists, today, args.fresh)
+    elif chosen:
+        tasks = _open_tasks(chosen)
+
+    # Dated tasks first (soonest first), then important, then newest.
+    tasks.sort(key=lambda t: t["created"], reverse=True)
+    tasks.sort(key=lambda t: (t["due"] is None, t["due"] or "", not t["important"]))
+    account = _account()
+    _emit({
+        "account": account,
+        "webUrl": _web_url(account),
+        "today": today,
+        "lists": views,
+        "list": chosen,
+        "tasks": tasks,
+        "dueCount": sum(1 for t in tasks if t["due"] and t["due"] <= today),
+    })
+
+
+def cmd_add(args):
+    body = {"title": _clean(args.title)}
+    if not body["title"]:
+        raise Fail("bad_input", "A task needs a title.")
+    if args.due:
+        body["dueDateTime"] = _due_body(args.due)
+    if args.reminder:
+        body.update(_reminder_fields(args.reminder))
+    if args.important:
+        body["importance"] = "high"
+    t = _graph("POST", f"/me/todo/lists/{_check_id(args.list, 'list')}/tasks", body)
+    _emit({"task": _task(t)})
+
+
+def _task_path(args):
+    return f"/me/todo/lists/{_check_id(args.list, 'list')}/tasks/{_check_id(args.task, 'task')}"
+
+
+def _patch(args, body):
+    _emit({"task": _task(_graph("PATCH", _task_path(args), body))})
+
+
+def cmd_update(args):
+    body = {}
+    if args.title is not None:
+        body["title"] = _clean(args.title)
+        if not body["title"]:
+            raise Fail("bad_input", "A task needs a title.")
+    if args.due is not None:
+        body["dueDateTime"] = _due_body(args.due)
+    if args.reminder is not None:
+        body.update(_reminder_fields(args.reminder))
+    if not body:
+        raise Fail("bad_input", "Nothing to change.")
+    _patch(args, body)
+
+
+def cmd_delete(args):
+    _graph("DELETE", _task_path(args))
+    _emit({"ok": True})
+
+
+def cmd_complete(args):
+    _patch(args, {"status": "notStarted" if args.undo else "completed"})
+
+
+def cmd_important(args):
+    _patch(args, {"importance": "normal" if args.off else "high"})
+
+
+# ---------------------------------------------------------------- main
+
+def main():
+    p = argparse.ArgumentParser(prog="mstodo", description="Microsoft To Do from the terminal.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status").set_defaults(func=cmd_status)
+    sub.add_parser("login").set_defaults(func=cmd_login)
+    sub.add_parser("logout").set_defaults(func=cmd_logout)
+    sub.add_parser("lists").set_defaults(func=cmd_lists)
+
+    s = sub.add_parser("tasks")
+    s.add_argument("--list")
+    s.add_argument("--fresh", action="store_true", help="don't reuse the recent snapshot")
+    s.set_defaults(func=cmd_tasks)
+
+    s = sub.add_parser("add")
+    s.add_argument("--list", required=True)
+    s.add_argument("--title", required=True)
+    s.add_argument("--due")
+    s.add_argument("--reminder")
+    s.add_argument("--important", action="store_true")
+    s.set_defaults(func=cmd_add)
+
+    s = sub.add_parser("update")
+    s.add_argument("--list", required=True)
+    s.add_argument("--task", required=True)
+    s.add_argument("--title")
+    s.add_argument("--due")
+    s.add_argument("--reminder")
+    s.set_defaults(func=cmd_update)
+
+    s = sub.add_parser("delete")
+    s.add_argument("--list", required=True)
+    s.add_argument("--task", required=True)
+    s.set_defaults(func=cmd_delete)
+
+    for name, flag, func in (("complete", "--undo", cmd_complete), ("important", "--off", cmd_important)):
+        s = sub.add_parser(name)
+        s.add_argument("--list", required=True)
+        s.add_argument("--task", required=True)
+        s.add_argument(flag, action="store_true")
+        s.set_defaults(func=func)
+
+    args = p.parse_args()
+    try:
+        args.func(args)
+    except Fail as e:
+        if sys.stdout.isatty():
+            print(e.message, file=sys.stderr)
+        else:
+            _emit({"error": e.code, "message": e.message})
+        sys.exit(e.exit_code)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()

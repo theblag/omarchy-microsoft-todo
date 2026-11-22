@@ -1,0 +1,171 @@
+# Microsoft To Do for Omarchy
+
+Your Microsoft To Do tasks in the Omarchy bar. A badge shows what's due today
+or overdue, and the panel lets you tick tasks off, star them, add new ones and
+switch between lists.
+
+Works with personal Microsoft accounts and work or school accounts.
+
+## Install
+
+1. **Add the plugin.** In a terminal, run:
+
+   ```sh
+   omarchy plugin add https://github.com/theblag/omarchy-ms-todo --enable
+   ```
+
+   Omarchy shows a warning that plugins run unsandboxed and asks you to
+   confirm, then asks which part of the bar to put the widget in. The checklist
+   icon appears in your bar right away.
+
+   > A plain `git clone` is not enough: Omarchy only loads plugins from
+   > `~/.config/omarchy/plugins/<plugin-id>/` and only shows them once enabled.
+   > If you do clone by hand, clone into
+   > `~/.config/omarchy/plugins/io.github.theblag.ms-todo` and then run
+   > `omarchy plugin enable io.github.theblag.ms-todo`.
+
+2. **Sign in.** Click the icon, then **Sign in with Microsoft**. Your browser
+   opens Microsoft's sign-in page and the panel shows a code, already copied
+   to your clipboard. Paste the code, sign in with your personal, work or
+   school account, and accept the permission prompt. Your tasks appear in the
+   panel a few seconds later.
+
+3. **Optional:** move the widget with
+   `omarchy bar move io.github.theblag.ms-todo --section left` (sections:
+   `left`, `centerBegin`, `centerEnd`, `right`).
+
+Nothing else to install: the plugin needs `python3` and `wl-copy`, which both
+ship with Omarchy, and no Python packages.
+
+### Do I need to create an Azure app?
+
+No. The plugin comes with a public app registration that everyone shares.
+It only identifies the plugin to Microsoft; each person signs in with their
+own account, sees only their own tasks, and keeps their tokens on their own
+machine. The plugin's author never receives your tasks or tokens.
+
+Two things you may run into:
+
+- **"Need admin approval"** on a work or school account means your
+  organization only allows apps an administrator has approved. Ask your IT
+  admin to approve it, or create your own app registration in your
+  organization (see [Using your own app registration](#using-your-own-app-registration)).
+  Personal Microsoft accounts are never affected.
+- **"Unverified"** on the permission prompt is normal for community projects.
+  It means the publisher hasn't gone through Microsoft's paid partner
+  verification.
+
+### Update and remove
+
+```sh
+omarchy plugin update io.github.theblag.ms-todo
+omarchy plugin remove io.github.theblag.ms-todo
+```
+
+Removing the plugin doesn't sign you out. Use **Sign out** in the panel first,
+or delete `~/.local/state/mstodo/`.
+
+## Using it
+
+- **Add** a task in the field at the top; it shows up straight away.
+- **Pick a list or a smart view** from the dropdown. Smart views gather tasks
+  from all your lists: **Today** (due today or overdue), **Important**
+  (starred) and **Planned** (has a due date). Microsoft doesn't let apps read
+  *My Day*, so Today is the closest match. Tasks added from a smart view go to
+  your default list, like in the To Do apps.
+- **Click a task** to open its details: due date, reminder and delete. Quick
+  picks (Today, Tomorrow, Next week, Later today) or a calendar.
+- Tick the circle to finish a task; tick it again within a second or two to undo.
+
+| Key | In the list | In a task's details |
+| --- | --- | --- |
+| ↑ ↓ / j k | Move between tasks | |
+| → / e | Open details | |
+| ← / Esc | Close the panel | Back to the list |
+| Enter / Space | Mark done | |
+| s | Star / unstar | Star / unstar |
+| x | Delete (press twice) | |
+| d | | Pick a due date |
+| m | | Pick a reminder |
+| a | Add a task | |
+| r | Refresh | Refresh |
+| o | Open Microsoft To Do in the browser | |
+
+Middle-click the bar icon to refresh.
+
+From a script or a Hyprland keybinding:
+
+```sh
+omarchy-shell io.github.theblag.ms-todo add "Buy milk"
+omarchy-shell io.github.theblag.ms-todo toggle
+omarchy-shell io.github.theblag.ms-todo count      # tasks due today or overdue
+```
+
+## Settings
+
+In `~/.config/omarchy/shell.json`, on the widget's entry:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `badge` | `"due"` | `due` counts tasks due today or overdue, `all` counts open tasks, `none` hides the badge |
+| `interval` | `300` | Seconds between background checks. `0` turns them off; tasks then load only when you open the panel |
+
+With the default settings the widget contacts Microsoft Graph every 5 minutes
+while you're signed in, so the badge stays current.
+
+## Privacy
+
+- Each person signs in with their own Microsoft account. The plugin only asks
+  for `Tasks.ReadWrite` (your To Do tasks) plus sign-in basics.
+- Tokens are stored in `~/.local/state/mstodo/token.json`, readable only by
+  you, and are sent only to Microsoft. Nothing is stored in the plugin folder.
+- **Sign out** in the panel deletes them.
+
+## Command line
+
+The backend is a single script you can also use directly:
+
+```sh
+bin/mstodo login
+bin/mstodo tasks
+bin/mstodo add --list <list-id> --title "Buy milk" --due 2026-12-01 --reminder 2026-11-30T18:00
+bin/mstodo update --list <list-id> --task <task-id> --due none
+bin/mstodo delete --list <list-id> --task <task-id>
+```
+
+Dates and times are in your local time zone.
+
+## Using your own app registration
+
+If your organization blocks the shared app, or you'd rather use your own:
+
+1. In the [Microsoft Entra admin center](https://entra.microsoft.com), go to
+   **App registrations** → **New registration**. Pick who can sign in:
+   *Accounts in any organizational directory and personal Microsoft accounts*
+   for everyone, or *this organizational directory only* for just your
+   organization. No redirect URI is needed.
+2. Under **Authentication**, set **Allow public client flows** to **Yes**.
+3. Under **API permissions**, add the delegated Microsoft Graph permission
+   `Tasks.ReadWrite`.
+4. Copy the **Application (client) ID** into `~/.config/mstodo/config.json`:
+
+   ```json
+   { "clientId": "00000000-0000-0000-0000-000000000000" }
+   ```
+
+   For a single-organization app, also add `"tenant": "<your tenant ID>"`.
+5. Click **Sign out** in the panel, then sign in again.
+
+The `MSTODO_CLIENT_ID` and `MSTODO_TENANT` environment variables work too and
+take precedence over the file.
+
+## Development
+
+Clone into `~/.config/omarchy/plugins/io.github.theblag.ms-todo`. The shell
+reloads plugins when files change, but this plugin's helper components
+(`TodoService.qml`, `Runner.qml`, `DatePicker.qml`) can stay cached; run
+`omarchy restart shell` after editing them.
+
+## License
+
+MIT

@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+# Token files must never be committed
+token*.json
+*.tmp
