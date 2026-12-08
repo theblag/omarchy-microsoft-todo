@@ -76,6 +76,10 @@ or delete `~/.local/state/mstodo/`.
 - **Click a task** to open its details: due date, reminder and delete. Quick
   picks (Today, Tomorrow, Next week, Later today) or a calendar.
 - Tick the circle to finish a task; tick it again within a second or two to undo.
+- **Completed** tasks sit under the open ones in each list, newest first. The
+  five most recent load with the list; **Show more** loads 20 more at a time.
+  Click the Completed header to fold the section away, or untick a completed
+  task to reopen it. Smart views show only open tasks.
 
 | Key | In the list | In a task's details |
 | --- | --- | --- |

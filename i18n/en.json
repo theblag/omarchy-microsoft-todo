@@ -63,5 +63,10 @@
   "empty.today": "Nothing due today",
   "empty.important": "No important tasks. Star a task to add it here.",
   "empty.planned": "No tasks with a due date",
-  "add.placeholderIn": "Add a task to %1"
+  "add.placeholderIn": "Add a task to %1",
+  "completed.title": "Completed",
+  "completed.more": "Show more",
+  "completed.today": "Completed today",
+  "completed.yesterday": "Completed yesterday",
+  "completed.on": "Completed %1"
 }

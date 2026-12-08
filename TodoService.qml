@@ -21,18 +21,35 @@ Item {
   property var lists: []
   property var currentList: null
   property var tasks: []
+  // The most recently completed tasks of a real list (none in smart views).
+  property var completed: []
+  property bool completedMore: false
+  // How many completed tasks to read; "show more" raises it, a new list resets it.
+  readonly property int completedPage: 5
+  readonly property int completedStep: 20
+  property int completedLimit: completedPage
   property string today: ""
   property string error: ""
   readonly property bool loading: fetcher.running
 
-  // Ids ticked off but not yet gone from the list (still undoable).
+  // The list or smart view picked but not loaded yet ("" when none): the panel
+  // shows its name and a spinner instead of the previous list's tasks.
+  property string switchingTo: ""
+  readonly property var pendingList: {
+    if (switchingTo === "") return null
+    for (var i = 0; i < lists.length; i++) if (String(lists[i].id) === switchingTo) return lists[i]
+    return null
+  }
+
+  // Ticks changed here but not yet moved between the open and completed
+  // lists (still undoable): task id -> done.
   property var doneIds: ({})
 
   readonly property int dueCount: {
     var n = 0
     for (var i = 0; i < tasks.length; i++) {
       var t = tasks[i]
-      if (t.due && today !== "" && t.due <= today && !doneIds[t.id]) n++
+      if (t.due && today !== "" && t.due <= today && !isDone(t)) n++
     }
     return n
   }
@@ -77,6 +94,7 @@ Item {
 
   function find(id) {
     for (var i = 0; i < tasks.length; i++) if (tasks[i].id === id) return tasks[i]
+    for (var j = 0; j < completed.length; j++) if (completed[j].id === id) return completed[j]
     return null
   }
 
@@ -108,9 +126,17 @@ Item {
   }
 
   function refresh(listId) {
-    if (listId !== undefined && listId !== null && listId !== "") _wantList = String(listId)
+    if (listId !== undefined && listId !== null && listId !== "") {
+      _wantList = String(listId)
+      if (!currentList || _wantList !== String(currentList.id)) {
+        completedLimit = completedPage
+        switchingTo = _wantList
+      } else {
+        switchingTo = ""
+      }
+    }
     if (fetcher.running || actor.running || queue.length > 0) { _refetch = true; return }
-    var args = ["tasks"]
+    var args = ["tasks", "--completed", String(completedLimit)]
     if (_wantList !== "") args.push("--list", _wantList)
     if (_wantFresh) args.push("--fresh")
     _wantList = ""
@@ -128,14 +154,29 @@ Item {
     currentList = data.list || null
     today = String(data.today || "")
     tasks = Array.isArray(data.tasks) ? data.tasks : []
-    if (listChanged) doneIds = ({})
-    else {
-      // Keep ticks only for tasks the server still lists (an undo in flight).
+    completed = Array.isArray(data.completed) ? data.completed : []
+    completedMore = data.completedMore === true
+    if (listChanged) {
+      doneIds = ({})
+      completedLimit = completedPage
+    } else {
+      // Keep a tick only while the server still disagrees with it.
       var keep = ({})
-      for (var id in doneIds) if (find(id)) keep[id] = true
+      for (var id in doneIds) {
+        var t = find(id)
+        if (t && !!t.completed !== doneIds[id]) keep[id] = doneIds[id]
+      }
       doneIds = keep
     }
     error = ""
+    switchingTo = ""
+  }
+
+  // Read the next few completed tasks of this list.
+  function showMoreCompleted() {
+    if (!completedMore || smartView !== "") return
+    completedLimit = Math.min(400, completed.length + completedStep)
+    refresh()
   }
 
   function signedOut() {
@@ -144,7 +185,11 @@ Item {
     lists = []
     currentList = null
     tasks = []
+    completed = []
+    completedMore = false
+    completedLimit = completedPage
     doneIds = ({})
+    switchingTo = ""
   }
 
   Runner {
@@ -155,9 +200,14 @@ Item {
         root.signedOut()
         root.error = ""
       } else if (code === 0 && data && !data.error) {
-        if (root._fetchEdits === root._edits) root.applyTasks(data)
-        else root._refetch = true
+        // A list picked while this fetch ran is read next; don't flash the
+        // old one in between.
+        var superseded = root._refetch && root.switchingTo !== ""
+          && (!data.list || String(data.list.id) !== root.switchingTo)
+        if (root._fetchEdits !== root._edits) root._refetch = true
+        else if (!superseded) root.applyTasks(data)
       } else {
+        root.switchingTo = ""
         root.error = root.trimError(data && data.message ? data.message : "Could not load tasks.")
       }
       if (root._refetch) {
@@ -210,7 +260,9 @@ Item {
   }
 
   function patchLocal(id, fields) {
-    tasks = sorted(tasks.map(function(t) { return t.id === id ? Object.assign({}, t, fields) : t }))
+    function patch(t) { return t.id === id ? Object.assign({}, t, fields) : t }
+    tasks = sorted(tasks.map(patch))
+    completed = completed.map(patch)
   }
 
   function editable(task) { return !!task && !task.pending && taskList(task) !== "" }
@@ -244,13 +296,16 @@ Item {
     })
   }
 
-  function isDone(task) { return !!(task && doneIds[task.id]) }
+  function isDone(task) {
+    if (!task) return false
+    return doneIds[task.id] !== undefined ? doneIds[task.id] : !!task.completed
+  }
 
   function toggleDone(task) {
     if (!editable(task)) return
     var undo = isDone(task)
     var next = Object.assign({}, doneIds)
-    if (undo) delete next[task.id]; else next[task.id] = true
+    if (!undo === !!task.completed) delete next[task.id]; else next[task.id] = !undo
     doneIds = next
     var args = taskArgs("complete", task)
     if (undo) args.push("--undo")
@@ -283,6 +338,7 @@ Item {
   function remove(task) {
     if (!editable(task)) return
     tasks = tasks.filter(function(t) { return t.id !== task.id })
+    completed = completed.filter(function(t) { return t.id !== task.id })
     enqueue(taskArgs("delete", task))
   }
 

@@ -40,6 +40,9 @@ Panel {
   readonly property string iconDelete: "󰆴"
   readonly property string iconClose: "󰅖"
   readonly property string iconSun: "\uDB81\uDD99"       // weather-sunny
+  readonly property string iconLoading: "\uDB81\uDF72"   // loading
+  readonly property string iconExpanded: "\uDB80\uDD40"  // chevron-down
+  readonly property string iconCollapsed: Commons.I18n.rightToLeft ? "\uDB80\uDD41" : "\uDB80\uDD42"
   readonly property string iconBack: Commons.I18n.rightToLeft ? "󰅂" : "󰅁"
 
   readonly property color foreground: bar ? bar.foreground : Color.foreground
@@ -59,6 +62,32 @@ Panel {
   }
 
   readonly property var tasks: todo.tasks
+  // Another list was picked and is loading: its name shows, its tasks don't yet.
+  readonly property bool switching: todo.switchingTo !== ""
+  readonly property var shownList: todo.pendingList || todo.currentList
+  // Spinner in place of the tasks while a list loads, the first one included.
+  readonly property bool showSpinner: switching || (todo.signedIn === null && todo.loading)
+  // Fades the new list's tasks in once they arrive.
+  property real bodyOpacity: 1
+  NumberAnimation {
+    id: fadeIn
+    target: root
+    property: "bodyOpacity"
+    from: 0
+    to: 1
+    duration: Style.duration(180)
+    easing.type: Easing.OutCubic
+  }
+  onSwitchingChanged: {
+    cursor = -1
+    armedId = ""
+    if (!switching) fadeIn.restart()
+  }
+  // The completed section under the open tasks (real lists only).
+  property bool showCompleted: true
+  readonly property var completedShown: showCompleted ? todo.completed : []
+  // What the cursor moves over: open tasks, then the completed ones shown.
+  readonly property var rows: switching ? [] : tasks.concat(completedShown)
   property int cursor: -1
   // Task id armed for deletion from the list with x (press x again).
   property string armedId: ""
@@ -181,15 +210,24 @@ Panel {
     return !!task && !!task.due && todo.today !== "" && task.due <= todo.today
   }
 
+  function completedText(task) {
+    var day = parseDate(task && task.completed)
+    if (!day) return ""
+    var days = Math.round(((parseDate(todo.today) || daysFromToday(0)) - day) / 86400000)
+    if (days === 0) return strings.t("completed.today")
+    if (days === 1) return strings.t("completed.yesterday")
+    return strings.t("completed.on").arg(dayLabel(day))
+  }
+
   // ---------------------------------------------------------------- navigation
 
-  function current() { return cursor >= 0 && cursor < tasks.length ? tasks[cursor] : null }
+  function current() { return cursor >= 0 && cursor < rows.length ? rows[cursor] : null }
 
   function moveCursor(dy) {
     armedId = ""
-    if (tasks.length === 0) { cursor = -1; return }
-    cursor = cursor < 0 ? 0 : Math.max(0, Math.min(tasks.length - 1, cursor + dy))
-    var row = taskColumn.children[cursor]
+    if (rows.length === 0) { cursor = -1; return }
+    cursor = cursor < 0 ? 0 : Math.max(0, Math.min(rows.length - 1, cursor + dy))
+    var row = cursor < tasks.length ? openRepeater.itemAt(cursor) : doneRepeater.itemAt(cursor - tasks.length)
     if (!row) return
     Qt.callLater(function() {
       var top = row.mapToItem(flick.contentItem, 0, 0).y
@@ -252,7 +290,7 @@ Panel {
 
   // The task in the detail view went away (deleted, or finished elsewhere).
   onDetailChanged: if (view === "detail" && !detail) back()
-  onTasksChanged: if (cursor >= tasks.length) cursor = tasks.length - 1
+  onRowsChanged: if (cursor >= rows.length) cursor = rows.length - 1
   onOpenedChanged: if (opened) {
     cursor = -1
     armedId = ""
@@ -284,7 +322,8 @@ Panel {
     }
     function state(): string {
       return JSON.stringify({ signedIn: todo.signedIn, list: todo.currentList ? todo.currentList.name : null,
-        lists: todo.lists.length, tasks: todo.tasks.length, error: todo.error, loading: todo.loading })
+        lists: todo.lists.length, tasks: todo.tasks.length, completed: todo.completed.length,
+        completedMore: todo.completedMore, error: todo.error, loading: todo.loading })
     }
   }
 
@@ -432,11 +471,11 @@ Panel {
 
           PanelHero {
             width: parent.width
-            title: todo.signedIn === true && todo.currentList ? root.viewName(todo.currentList) : strings.t("title")
+            title: todo.signedIn === true && root.shownList ? root.viewName(root.shownList) : strings.t("title")
             meta: todo.signedIn === true
               ? (todo.account && todo.account.username ? todo.account.username : "")
               : (todo.signedIn === false ? strings.t("signedOut") : strings.t("loading"))
-            detail: todo.signedIn === true
+            detail: todo.signedIn === true && !root.switching
               ? strings.tn("hero.open", todo.tasks.length).arg(Commons.I18n.formatNumber(todo.tasks.length))
               : ""
             foreground: root.foreground
@@ -536,7 +575,7 @@ Panel {
             showLabel: false
             foreground: root.foreground
             fontFamily: root.fontFamily
-            value: todo.currentList ? String(todo.currentList.id) : ""
+            value: root.shownList ? String(root.shownList.id) : ""
             options: todo.lists.map(function(l) { return { value: String(l.id), label: root.viewLabel(l) } })
             onChanged: function(v) {
               root.cursor = -1
@@ -547,6 +586,9 @@ Panel {
           TextField {
             id: addField
             visible: todo.signedIn === true && todo.currentList !== null
+            // Until the picked list loads, a new task would land in the old one.
+            enabled: !root.switching
+            opacity: enabled ? 1 : 0.5
             width: parent.width
             placeholderText: todo.smartView !== "" && todo.defaultList()
               ? strings.t("add.placeholderIn").arg(root.plain(todo.defaultList().name))
@@ -563,8 +605,49 @@ Panel {
             }
           }
 
+          Column {
+            id: loadingBlock
+            visible: root.showSpinner
+            width: parent.width
+            topPadding: Style.space(18)
+            bottomPadding: Style.space(18)
+            spacing: Style.space(8)
+
+            Text {
+              anchors.horizontalCenter: parent.horizontalCenter
+              width: Style.font.heading * 1.5
+              height: width
+              horizontalAlignment: Text.AlignHCenter
+              verticalAlignment: Text.AlignVCenter
+              text: root.iconLoading
+              textFormat: Text.PlainText
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.heading
+              transformOrigin: Item.Center
+
+              // Linear, as constant motion should be; still when animations are off.
+              RotationAnimation on rotation {
+                from: 0
+                to: 360
+                duration: Style.duration(900)
+                loops: Animation.Infinite
+                running: loadingBlock.visible && !Style.reduceMotion
+              }
+            }
+            Text {
+              anchors.horizontalCenter: parent.horizontalCenter
+              text: strings.t("loading")
+              textFormat: Text.PlainText
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+          }
+
           Text {
-            visible: todo.signedIn === true && todo.tasks.length === 0 && !todo.loading
+            visible: todo.signedIn === true && todo.tasks.length === 0 && !todo.loading && !root.switching
+            opacity: root.bodyOpacity
             width: parent.width
             topPadding: Style.space(8)
             bottomPadding: Style.space(8)
@@ -578,11 +661,13 @@ Panel {
 
           Column {
             id: taskColumn
-            visible: todo.signedIn === true && todo.tasks.length > 0
+            visible: todo.signedIn === true && todo.tasks.length > 0 && !root.switching
+            opacity: root.bodyOpacity
             width: parent.width
             spacing: Style.space(4)
 
             Repeater {
+              id: openRepeater
               model: todo.tasks
               TaskRow {
                 required property var modelData
@@ -592,6 +677,88 @@ Panel {
                 rowIndex: index
               }
             }
+          }
+
+          // ---------------------------------------------- completed
+
+          CursorSurface {
+            id: completedHeader
+            visible: todo.signedIn === true && todo.smartView === "" && todo.completed.length > 0 && !root.switching
+            opacity: root.bodyOpacity
+            width: parent.width
+            foreground: root.foreground
+            implicitHeight: completedHeaderRow.implicitHeight + Style.space(8)
+
+            MouseArea {
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.showCompleted = !root.showCompleted
+            }
+
+            RowLayout {
+              id: completedHeaderRow
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.leftMargin: Style.space(8)
+              anchors.rightMargin: Style.space(8)
+              spacing: Style.space(8)
+
+              Text {
+                text: root.showCompleted ? root.iconExpanded : root.iconCollapsed
+                textFormat: Text.PlainText
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+              }
+              Text {
+                Layout.fillWidth: true
+                text: strings.t("completed.title")
+                textFormat: Text.PlainText
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                font.bold: true
+              }
+              Text {
+                text: Commons.I18n.formatNumber(todo.completed.length) + (todo.completedMore ? "+" : "")
+                textFormat: Text.PlainText
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+            }
+          }
+
+          Column {
+            id: completedColumn
+            visible: completedHeader.visible && root.showCompleted
+            opacity: root.bodyOpacity
+            width: parent.width
+            spacing: Style.space(4)
+
+            Repeater {
+              id: doneRepeater
+              model: root.completedShown
+              TaskRow {
+                required property var modelData
+                required property int index
+                width: completedColumn.width
+                task: modelData
+                rowIndex: root.tasks.length + index
+              }
+            }
+          }
+
+          Chip {
+            visible: completedColumn.visible && todo.completedMore
+            opacity: (enabled ? 1 : 0.5) * root.bodyOpacity
+            anchors.horizontalCenter: parent.horizontalCenter
+            text: todo.loading && todo.completedLimit > todo.completed.length
+              ? strings.t("loading") : strings.t("completed.more")
+            enabled: !todo.loading
+            onClicked: todo.showMoreCompleted()
           }
 
           PanelSeparator {
@@ -974,6 +1141,12 @@ Panel {
       if (!task) return ""
       var parts = []
       if (todo.smartView !== "" && task.listName) parts.push(root.plain(task.listName))
+      if (task.completed) {
+        // A completed task: when it was done says more than when it was due.
+        var doneOn = root.completedText(task)
+        if (doneOn !== "") parts.push(doneOn)
+        return parts.join("  ·  ")
+      }
       var due = root.dueText(task)
       if (due !== "") parts.push(due)
       var rem = root.reminderText(task)

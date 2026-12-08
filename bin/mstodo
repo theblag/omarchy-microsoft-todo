@@ -12,7 +12,9 @@ in", 1 anything else (with {"error": ..., "message": ...} on stdout).
   mstodo login                      device code sign-in (JSON lines, or text on a tty)
   mstodo logout
   mstodo lists
-  mstodo tasks [--list ID]          open tasks in a list or smart view (remembered)
+  mstodo tasks [--list ID] [--completed N]
+                                    open tasks in a list or smart view (remembered), and
+                                    the N most recently completed tasks of a list (default 5)
                                     smart views: smart:today, smart:important, smart:planned
   mstodo add --list ID --title T [--due YYYY-MM-DD] [--reminder YYYY-MM-DDTHH:MM] [--important]
   mstodo update --list ID --task ID [--title T] [--due DATE|none] [--reminder DATETIME|none]
@@ -83,6 +85,8 @@ TIMEOUT = 20
 MAX_RESPONSE = 4 * 1024 * 1024
 MAX_PAGES = 5
 MAX_TITLE = 400
+DEFAULT_COMPLETED = 5
+MAX_COMPLETED = 400
 ID_RE = re.compile(r"^[A-Za-z0-9_\-=+/]{1,512}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 DATETIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$")
@@ -504,7 +508,15 @@ def _task(t):
         "due": due.strftime("%Y-%m-%d") if due else None,
         "reminder": reminder.strftime("%Y-%m-%dT%H:%M") if reminder else None,
         "created": str(t.get("createdDateTime") or "")[:25],
+        # To Do keeps only the day a task was completed (as midnight), so take
+        # the date as stored rather than shifting it into the local zone.
+        "completed": _completed_date(t) if t.get("status") == "completed" else None,
     }
+
+
+def _completed_date(t):
+    day = str((t.get("completedDateTime") or {}).get("dateTime") or "")[:10]
+    return day if DATE_RE.match(day) else ""
 
 
 def cmd_lists(_args):
@@ -521,6 +533,25 @@ def _open_tasks(lst):
             task["listId"], task["listName"] = lst["id"], lst["name"]
             out.append(task)
     return out
+
+
+def _completed_tasks(lst, limit):
+    """The `limit` most recently completed tasks in a list, and whether there are more."""
+    if limit <= 0:
+        return [], False
+    want = limit + 1  # one extra tells whether there are more
+    path = (f"/me/todo/lists/{_check_id(lst['id'], 'list')}/tasks"
+            f"?$top={min(want, 100)}"
+            "&$filter=" + urllib.parse.quote("status eq 'completed'")
+            + "&$orderby=" + urllib.parse.quote("completedDateTime/dateTime desc"))
+    out, url = [], path
+    for _ in range(MAX_PAGES):
+        data = _graph("GET", url) or {}
+        out.extend(_task(t) for t in data.get("value") or [] if ID_RE.match(t.get("id") or ""))
+        url = data.get("@odata.nextLink")
+        if len(out) >= want or not url or not url.startswith(GRAPH + "/"):
+            break
+    return out[:limit], len(out) > limit
 
 
 def _all_open_tasks(lists, fresh):
@@ -563,11 +594,19 @@ def cmd_tasks(args):
                 _write_private(PREFS_PATH, {**prefs, "list": chosen["id"]})
 
     today = dt.date.today().isoformat()
-    tasks = []
+    tasks, completed, more = [], [], False
     if chosen and chosen.get("smart"):
         tasks = _smart_tasks(chosen["id"], lists, today, args.fresh)
     elif chosen:
-        tasks = _open_tasks(chosen)
+        limit = max(0, min(MAX_COMPLETED, args.completed))
+        access_token()  # refresh once up front, not in both threads
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            open_job = pool.submit(_open_tasks, chosen)
+            done_job = pool.submit(_completed_tasks, chosen, limit)
+            tasks = open_job.result()
+            completed, more = done_job.result()
+        for t in completed:
+            t["listId"], t["listName"] = chosen["id"], chosen["name"]
 
     # Dated tasks first (soonest first), then important, then newest.
     tasks.sort(key=lambda t: t["created"], reverse=True)
@@ -580,6 +619,8 @@ def cmd_tasks(args):
         "lists": views,
         "list": chosen,
         "tasks": tasks,
+        "completed": completed,
+        "completedMore": more,
         "dueCount": sum(1 for t in tasks if t["due"] and t["due"] <= today),
     })
 
@@ -647,6 +688,8 @@ def main():
     s = sub.add_parser("tasks")
     s.add_argument("--list")
     s.add_argument("--fresh", action="store_true", help="don't reuse the recent snapshot")
+    s.add_argument("--completed", type=int, default=DEFAULT_COMPLETED, metavar="N",
+                   help=f"also list the N most recently completed tasks (default {DEFAULT_COMPLETED}, max {MAX_COMPLETED})")
     s.set_defaults(func=cmd_tasks)
 
     s = sub.add_parser("add")
