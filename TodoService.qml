@@ -418,5 +418,16 @@ Item {
     onTriggered: root.refresh()
   }
 
+  // Desktop notifications for reminders that are due: the backend sends each
+  // one once (notify-send) and remembers it, so this just asks every minute.
+  Runner { id: reminders }
+  Timer {
+    interval: 60000
+    repeat: true
+    running: root.signedIn === true
+    triggeredOnStart: true
+    onTriggered: reminders.start(root.run(["remind"]))
+  }
+
   Component.onCompleted: refresh()
 }
