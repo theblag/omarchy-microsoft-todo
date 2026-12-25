@@ -47,9 +47,9 @@ Panel {
   readonly property string iconCollapsed: Commons.I18n.rightToLeft ? "\uDB80\uDD41" : "\uDB80\uDD42"
   readonly property string iconBack: Commons.I18n.rightToLeft ? "󰅂" : "󰅁"
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
-  readonly property color accent: Color.accent
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
+  readonly property color accent: Commons.Color.accent
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property var locale: Qt.locale(Commons.I18n.formatLocale)
@@ -480,7 +480,7 @@ Panel {
         font.pixelSize: root.badgeFont
         font.bold: true
         renderType: Text.NativeRendering
-        color: Color.background
+        color: Commons.Color.background
       }
     }
 
