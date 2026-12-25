@@ -135,7 +135,10 @@ While you're signed in, the widget contacts Microsoft Graph in the background:
   for `Tasks.ReadWrite` (your To Do tasks) plus sign-in basics.
 - Tokens are stored in `~/.local/state/mstodo/token.json`, readable only by
   you, and are sent only to Microsoft. Nothing is stored in the plugin folder.
-- **Sign out** in the panel deletes them.
+- **Sign out** in the panel deletes them. The permission you gave the app stays
+  on your Microsoft account until you remove it, which you can do at any time:
+  at <https://account.live.com/consent/Manage> for a personal account, or
+  <https://myapps.microsoft.com> for a work or school account.
 
 ## Command line
 
