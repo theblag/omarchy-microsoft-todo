@@ -21,8 +21,8 @@ import qs.Ui
 Panel {
   id: root
 
-  moduleName: "io.github.theblag.ms-todo"
-  ipcTarget: "io.github.theblag.ms-todo"
+  moduleName: "io.github.theblag.microsoft-todo"
+  ipcTarget: "io.github.theblag.microsoft-todo"
   manageIpc: false
 
   readonly property string iconApp: "󰝖"       // format-list-checks

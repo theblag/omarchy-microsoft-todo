@@ -36,6 +36,7 @@ import datetime as dt
 import fcntl
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -83,7 +84,12 @@ SNAPSHOT_TTL = 60
 # When the last edit happened, so a read that started earlier is never cached.
 EDITED_PATH = STATE_DIR / "edited"
 NOTIFIED_PATH = STATE_DIR / "notified.json"
-USER_FILES = (TOKEN_PATH, PREFS_PATH, SNAPSHOT_PATH, EDITED_PATH, NOTIFIED_PATH)
+# Open tasks with a reminder, so the check every minute needs no network. Edits
+# made here update it; changes made elsewhere arrive with the next re-read.
+REMINDERS_PATH = STATE_DIR / "reminders.json"
+REMINDERS_TTL = 300
+REMINDERS_OLD = 900
+USER_FILES = (TOKEN_PATH, PREFS_PATH, SNAPSHOT_PATH, EDITED_PATH, NOTIFIED_PATH, REMINDERS_PATH)
 
 TIMEOUT = 20
 MAX_RESPONSE = 4 * 1024 * 1024
@@ -617,16 +623,52 @@ def _smart_tasks(view, lists, today, fresh):
     return [t for t in tasks if t["due"] and t["due"] <= today]
 
 
-def cmd_remind(args):
-    """Desktop-notify each open task whose reminder time has passed, once."""
+def _reminder(task):
+    return {"id": task["id"], "title": task["title"], "reminder": task["reminder"]}
+
+
+def _sync_reminders(saved):
+    """Re-read reminders from every list; the saved copy if that isn't possible."""
+    started = time.time()
+    try:
+        tasks = [_reminder(t) for t in _all_open_tasks(_lists(), False) if t["reminder"]]
+    except Fail as e:
+        if e.exit_code == 2 or not saved:
+            raise
+        return saved["tasks"]  # offline: reminders still go off
+    with _locked():
+        # An edit that landed meanwhile may be missing from what was read: keep
+        # the copy that edit updated, and read again next time.
+        if _last_edit() >= started:
+            newer = _read_json(REMINDERS_PATH)
+            return newer["tasks"] if newer else tasks
+        if _signed_in_locked():
+            _write_private(REMINDERS_PATH, {"at": started, "tasks": tasks})
+    return tasks
+
+
+def _save_reminder(task_id, task=None):
+    """Carry an edit made here into the saved copy (no task: it was deleted)."""
+    with _locked():
+        saved = _read_json(REMINDERS_PATH)
+        if not saved:
+            return
+        tasks = [t for t in saved["tasks"] if t["id"] != task_id]
+        if task and task["reminder"] and task["completed"] is None:
+            tasks.append(_reminder(task))
+        _write_private(REMINDERS_PATH, {**saved, "tasks": tasks})
+
+
+def _notify_due(tasks):
+    """Desktop-notify each task whose reminder time has passed, once."""
     now = dt.datetime.now().strftime("%Y-%m-%dT%H:%M")
     oldest = (dt.datetime.now() - dt.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M")
     seen = _read_json(NOTIFIED_PATH) or {}
     fired = []
-    for t in _all_open_tasks(_lists(), False):
-        r = t.get("reminder")
+    for t in tasks:
+        r = t["reminder"]
         key = f"{t['id']}|{r}"
-        if r and oldest <= r <= now and key not in seen:
+        if oldest <= r <= now and key not in seen:
             fired.append(t)
             seen[key] = r
     seen = {k: v for k, v in seen.items() if v >= oldest}
@@ -640,7 +682,25 @@ def cmd_remind(args):
                            timeout=5, check=False)
         except (OSError, subprocess.SubprocessError):
             pass
-    _emit({"notified": len(fired)})
+    return len(fired)
+
+
+def cmd_remind(args):
+    """Notify about due reminders, syncing them every few minutes."""
+    saved = _read_json(REMINDERS_PATH)
+    age = time.time() - saved["at"] if saved else -1
+    count = 0
+    # A recent copy is good enough to notify from right away. An old one (the
+    # computer was asleep) may list tasks finished since, so sync it first.
+    if 0 <= age < REMINDERS_OLD:
+        count = _notify_due(saved["tasks"])
+        if age < REMINDERS_TTL:
+            _emit({"notified": count})
+            return
+        # Checks run on the minute everywhere; don't all sync at that second.
+        time.sleep(random.uniform(1, 20))
+    count += _notify_due(_sync_reminders(_read_json(REMINDERS_PATH)))
+    _emit({"notified": count})
 
 
 def cmd_tasks(args):
@@ -708,7 +768,9 @@ def cmd_add(args):
     if args.important:
         body["importance"] = "high"
     t = _graph("POST", f"/me/todo/lists/{_check_id(args.list, 'list')}/tasks", body)
-    _emit({"task": _task(t)})
+    task = _task(t)
+    _save_reminder(task["id"], task)
+    _emit({"task": task})
 
 
 def _task_path(args):
@@ -716,7 +778,9 @@ def _task_path(args):
 
 
 def _patch(args, body):
-    _emit({"task": _task(_graph("PATCH", _task_path(args), body))})
+    task = _task(_graph("PATCH", _task_path(args), body))
+    _save_reminder(args.task, task)
+    _emit({"task": task})
 
 
 def cmd_update(args):
@@ -736,11 +800,18 @@ def cmd_update(args):
 
 def cmd_delete(args):
     _graph("DELETE", _task_path(args))
+    _save_reminder(args.task)
     _emit({"ok": True})
 
 
 def cmd_complete(args):
-    _patch(args, {"status": "notStarted" if args.undo else "completed"})
+    if args.undo:
+        _patch(args, {"status": "notStarted"})
+        return
+    # Left to itself Graph files the task under today's date in UTC, which can
+    # be yesterday or tomorrow here. It keeps dates as midnight UTC.
+    today = dt.date.today().isoformat() + "T00:00:00"
+    _patch(args, {"status": "completed", "completedDateTime": {"dateTime": today, "timeZone": "UTC"}})
 
 
 def cmd_important(args):

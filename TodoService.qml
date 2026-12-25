@@ -463,13 +463,22 @@ Item {
 
   // Desktop notifications for reminders that are due: the backend sends each
   // one once (notify-send) and remembers it, so this just asks every minute.
+  // It works from a saved copy and contacts Microsoft only every 5 minutes.
   Runner { id: reminders }
+  function checkReminders() {
+    reminders.start(run(["remind"]))
+    // Again as the next clock minute starts, since reminders are set to the
+    // minute; the half second keeps an early timer from landing before it.
+    nextMinute.interval = 60500 - Date.now() % 60000
+    nextMinute.restart()
+  }
   Timer {
-    interval: 60000
-    repeat: true
-    running: root.signedIn === true
-    triggeredOnStart: true
-    onTriggered: reminders.start(root.run(["remind"]))
+    id: nextMinute
+    onTriggered: if (root.signedIn === true) root.checkReminders()
+  }
+  onSignedInChanged: {
+    if (signedIn !== true) nextMinute.stop()
+    else if (!nextMinute.running) checkReminders()
   }
 
   Component.onCompleted: refresh()
