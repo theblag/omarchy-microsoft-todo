@@ -14,7 +14,7 @@ by or supported by Microsoft.
 1. **Add the plugin.** In a terminal, run:
 
    ```sh
-   omarchy plugin add https://github.com/theblag/omarchy-ms-todo --enable
+   omarchy plugin add https://github.com/theblag/omarchy-microsoft-todo --enable
    ```
 
    Omarchy shows a warning that plugins run unsandboxed and asks you to

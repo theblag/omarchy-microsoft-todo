@@ -6,7 +6,7 @@
   "author": "Aditya A",
   "license": "MIT",
   "description": "Your Microsoft To Do tasks in the bar: tick them off, star them, add new ones and switch lists. Works with personal, work and school accounts.",
-  "homepage": "https://github.com/theblag/omarchy-ms-todo",
+  "homepage": "https://github.com/theblag/omarchy-microsoft-todo",
   "kinds": [
     "bar-widget"
   ],
