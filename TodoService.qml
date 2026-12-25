@@ -118,6 +118,8 @@ Item {
   property int _fetchEdits: 0
 
   property bool _wantFresh: false
+  // A failed edit is followed by a re-read; its message has to outlive that.
+  property bool _keepError: false
 
   // A refresh the user asked for skips the backend's short-lived snapshot.
   function reload() {
@@ -168,7 +170,8 @@ Item {
       }
       doneIds = keep
     }
-    error = ""
+    if (!_keepError) error = ""
+    _keepError = false
     switchingTo = ""
   }
 
@@ -223,6 +226,11 @@ Item {
   property var queue: []
 
   function enqueue(args, onDone) {
+    if (!actor.running && queue.length === 0) {
+      // A new round of edits: the last round's error is old news.
+      error = ""
+      _keepError = false
+    }
     _edits++
     queue = queue.concat([{ args: args, onDone: onDone || null }])
     pump()
@@ -244,7 +252,10 @@ Item {
       var job = actor.job
       actor.job = null
       if (code === 2) root.signedOut()
-      else if (code !== 0) root.error = root.trimError(data && data.message ? data.message : "Microsoft To Do didn't accept that change.")
+      else if (code !== 0) {
+        root.error = root.trimError(data && data.message ? data.message : "Microsoft To Do didn't accept that change.")
+        root._keepError = true
+      }
       if (job && job.onDone) job.onDone(code === 0, data)
       if (root.queue.length > 0) root.pump()
       else settle.restart()
@@ -296,6 +307,31 @@ Item {
     })
   }
 
+  // onDone(ok, list) runs once Microsoft answers; the caller decides whether
+  // to switch to the new list.
+  function createList(name, onDone) {
+    name = String(name || "").trim()
+    if (name === "") return
+    // "--name=x" rather than "--name x", so a name may start with a dash.
+    enqueue(["add-list", "--name=" + name], function(ok, data) {
+      var made = ok && data && data.list ? data.list : null
+      if (made) root.lists = root.lists.concat([made])
+      if (onDone) onDone(ok, made)
+    })
+  }
+
+  function renameList(id, name, onDone) {
+    name = String(name || "").trim()
+    if (name === "") return
+    enqueue(["rename-list", "--list", String(id), "--name=" + name], function(ok, data) {
+      if (ok && data && data.list) {
+        root.lists = root.lists.map(function(l) { return l.id === data.list.id ? data.list : l })
+        if (root.currentList && root.currentList.id === data.list.id) root.currentList = data.list
+      }
+      if (onDone) onDone(ok)
+    })
+  }
+
   function isDone(task) {
     if (!task) return false
     return doneIds[task.id] !== undefined ? doneIds[task.id] : !!task.completed
@@ -319,6 +355,13 @@ Item {
     var args = taskArgs("important", task)
     if (!on) args.push("--off")
     enqueue(args)
+  }
+
+  function setTitle(task, title) {
+    title = String(title || "").trim()
+    if (!editable(task) || title === "" || title === task.title) return
+    patchLocal(task.id, { title: title })
+    enqueue(taskArgs("update", task).concat(["--title=" + title]))
   }
 
   // date: "YYYY-MM-DD" or "" to remove.

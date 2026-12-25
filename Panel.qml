@@ -8,7 +8,7 @@ import qs.Ui
 
 // Microsoft To Do in the bar: a badge with how many tasks are due, and a panel
 // to tick tasks off, star them, add new ones and switch lists. Clicking a task
-// opens its details: due date, reminder and delete.
+// opens its details: title, due date, reminder and delete.
 //
 // bin/mstodo does the Microsoft side; each user signs in with their own
 // account and their tokens stay in ~/.local/state/mstodo/.
@@ -39,6 +39,8 @@ Panel {
   readonly property string iconCalendar: "󰃭"
   readonly property string iconDelete: "󰆴"
   readonly property string iconClose: "󰅖"
+  readonly property string iconPlus: "\uDB81\uDC15"      // plus
+  readonly property string iconRename: "\uDB80\uDFEB"    // pencil
   readonly property string iconSun: "\uDB81\uDD99"       // weather-sunny
   readonly property string iconLoading: "\uDB81\uDF72"   // loading
   readonly property string iconExpanded: "\uDB80\uDD40"  // chevron-down
@@ -95,18 +97,32 @@ Panel {
   // "list" or "detail".
   property string view: "list"
   property string detailId: ""
-  readonly property var detail: detailId !== "" ? todo.find(detailId) : null
+  readonly property var detail: detailId === "" ? null
+    : (todo.find(detailId) || (editingTitle ? editedTask : null))
   // "", "due" or "reminder": which calendar is open in the detail view.
   property string picker: ""
   property string pickDate: ""
   property bool deleteArmed: false
+  property bool editingTitle: false
+  // Stands in for the task when a refresh drops it from the view mid-edit.
+  property var editedTask: null
+
+  // "", "new" or "rename": what the list name field is open for.
+  property string nameMode: ""
+  // The list being renamed.
+  property var nameList: null
+  property bool nameSaving: false
+  // Counts openings and closings, so a late answer can't touch a newer field.
+  property int nameTurn: 0
+  // The dropdown's last entry, which opens that field instead of a list.
+  readonly property string newListValue: "action:new-list"
 
   // The list dropdown opens downward inside the panel's window, so while it is
   // open the panel grows to hold it (it shows up to 8 rows, then scrolls).
   readonly property real pickerNeed: {
     if (!listPicker.popupOpen) return 0
-    var rows = Math.min(8, todo.lists.length)
-    return listPicker.y + listPicker.height + Style.spacing.xxs
+    var rows = Math.min(8, listPicker.options.length)
+    return listRow.y + listRow.height + Style.spacing.xxs
       + rows * Style.spacing.popupRowHeight + Math.max(0, rows - 1) * Style.spacing.labelGap
       + Style.space(8)
   }
@@ -240,6 +256,7 @@ Panel {
   function openDetail(task) {
     if (!task || task.pending) return
     detailId = task.id
+    editingTitle = false
     picker = ""
     deleteArmed = false
     armedId = ""
@@ -250,10 +267,71 @@ Panel {
 
   function back() {
     view = "list"
+    editingTitle = false
     picker = ""
     deleteArmed = false
     detailId = ""
     flick.contentY = 0
+    keyCatcher.forceActiveFocus()
+  }
+
+  function openNameField(mode) {
+    nameTurn++
+    nameMode = mode
+    nameSaving = false
+    nameList = mode === "rename" ? todo.currentList : null
+    nameField.text = nameList ? nameList.name : ""
+    nameField.selectAll()
+    nameField.forceActiveFocus()
+  }
+
+  function closeNameField() {
+    // Leave the focus alone if the user has moved on to another field.
+    var focused = nameField.focus
+    nameTurn++
+    nameMode = ""
+    nameSaving = false
+    if (focused) keyCatcher.forceActiveFocus()
+  }
+
+  function submitName() {
+    var name = nameField.text.trim()
+    if (nameSaving || name === "") return
+    if (nameList && nameList.name === name) { closeNameField(); return }
+    nameSaving = true
+    // On failure the field stays open with what was typed, under the error.
+    var turn = nameTurn
+    function saved(ok, made) {
+      if (turn !== root.nameTurn) return
+      root.nameSaving = false
+      if (!ok) return
+      // Switch to a new list only if the user is still waiting for it here.
+      var waiting = nameField.focus
+      root.closeNameField()
+      if (made && waiting) todo.refresh(made.id)
+    }
+    if (nameList) todo.renameList(nameList.id, name, saved)
+    else todo.createList(name, saved)
+  }
+
+  // Names the backend had to shorten, or that don't fit the field, can't be
+  // renamed here: saving would lose the rest.
+  function fits(item, name, field) { return !!item && !item.cut && name.length <= field.maximumLength }
+
+  readonly property bool titleEditable: !!detail && fits(detail, detail.title, titleField)
+
+  function editTitle() {
+    if (!titleEditable) return
+    editedTask = Object.assign({}, detail, { listId: todo.taskList(detail) })
+    titleField.text = detail.title
+    editingTitle = true
+    titleField.forceActiveFocus()
+  }
+
+  // An emptied title is left as it was.
+  function endTitleEdit(save) {
+    if (save) todo.setTitle(detail, titleField.text)
+    editingTitle = false
     keyCatcher.forceActiveFocus()
   }
 
@@ -289,12 +367,15 @@ Panel {
   }
 
   // The task in the detail view went away (deleted, or finished elsewhere).
-  onDetailChanged: if (view === "detail" && !detail) back()
+  // Deferred: back() changes what detail is made from, while it's updating.
+  onDetailChanged: if (view === "detail" && !detail) Qt.callLater(leaveMissing)
+  function leaveMissing() { if (view === "detail" && !detail) back() }
   onRowsChanged: if (cursor >= rows.length) cursor = rows.length - 1
   onOpenedChanged: if (opened) {
     cursor = -1
     armedId = ""
     if (view === "detail") back()
+    closeNameField()
     flick.contentY = 0
     todo.refresh()
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
@@ -304,6 +385,17 @@ Panel {
     id: disarm
     interval: 3000
     onTriggered: { root.armedId = ""; root.deleteArmed = false }
+  }
+
+  // Signing out hides whichever field was open; the panel needs its keys back.
+  Connections {
+    target: todo
+    function onSignedInChanged() {
+      if (todo.signedIn === true) return
+      root.editingTitle = false
+      root.closeNameField()
+      if (root.opened) keyCatcher.forceActiveFocus()
+    }
   }
 
   ShellIpc {
@@ -415,10 +507,11 @@ Panel {
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      blocked: addField.activeFocus || timeField.activeFocus
+      blocked: addField.activeFocus || nameField.activeFocus || titleField.activeFocus || timeField.activeFocus
       onCloseRequested: {
         if (root.view === "detail" && root.picker !== "") root.picker = ""
         else if (root.view === "detail") root.back()
+        else if (root.nameMode !== "") root.closeNameField()
         else root.close()
       }
       onTabRequested: function(direction) { root.switchPanel(direction) }
@@ -568,19 +661,59 @@ Panel {
 
           // ---------------------------------------------- signed in
 
-          Dropdown {
-            id: listPicker
-            visible: todo.signedIn === true && todo.lists.length > 1
+          RowLayout {
+            id: listRow
+            visible: todo.signedIn === true && todo.lists.length > 1 && root.nameMode === ""
             width: parent.width
-            showLabel: false
-            foreground: root.foreground
-            fontFamily: root.fontFamily
-            value: root.shownList ? String(root.shownList.id) : ""
-            options: todo.lists.map(function(l) { return { value: String(l.id), label: root.viewLabel(l) } })
-            onChanged: function(v) {
-              root.cursor = -1
-              todo.refresh(v)
+            spacing: Style.space(6)
+
+            Dropdown {
+              id: listPicker
+              Layout.fillWidth: true
+              showLabel: false
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              value: shownValue()
+              options: todo.lists.map(function(l) { return { value: String(l.id), label: root.viewLabel(l) } })
+                .concat([{ value: root.newListValue, label: root.iconPlus + "  " + strings.t("list.new") }])
+              function shownValue() { return root.shownList ? String(root.shownList.id) : "" }
+              onChanged: function(v) {
+                if (v === root.newListValue) {
+                  // Once the popup has closed and handed its focus back.
+                  Qt.callLater(function() { root.openNameField("new") })
+                } else {
+                  root.cursor = -1
+                  todo.refresh(v)
+                }
+                // Picking an entry overwrote the value; follow the shown list again.
+                value = Qt.binding(shownValue)
+              }
             }
+
+            // Smart views and Microsoft's own lists can't be renamed.
+            PanelActionButton {
+              visible: !root.switching && !!todo.currentList && !todo.currentList.smart && !todo.currentList.builtin
+                && root.fits(todo.currentList, todo.currentList.name, nameField)
+              iconText: root.iconRename
+              tooltipText: strings.t("action.renameList")
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              onClicked: root.openNameField("rename")
+            }
+          }
+
+          TextField {
+            id: nameField
+            visible: todo.signedIn === true && root.nameMode !== ""
+            width: parent.width
+            readOnly: root.nameSaving
+            opacity: root.nameSaving ? 0.5 : 1
+            placeholderText: strings.t(root.nameMode === "rename" ? "list.renamePlaceholder" : "list.newPlaceholder")
+            foreground: root.foreground
+            maximumLength: 120
+            Keys.onReturnPressed: root.submitName()
+            Keys.onEnterPressed: root.submitName()
+            Keys.onEscapePressed: root.closeNameField()
           }
 
           TextField {
@@ -817,7 +950,19 @@ Panel {
               Layout.alignment: Qt.AlignTop
               onClicked: root.back()
             }
+            TextField {
+              id: titleField
+              visible: root.editingTitle
+              Layout.fillWidth: true
+              placeholderText: strings.t("detail.titlePlaceholder")
+              foreground: root.foreground
+              maximumLength: 400
+              Keys.onReturnPressed: root.endTitleEdit(true)
+              Keys.onEnterPressed: root.endTitleEdit(true)
+              Keys.onEscapePressed: root.endTitleEdit(false)
+            }
             Text {
+              visible: !root.editingTitle
               Layout.fillWidth: true
               Layout.alignment: Qt.AlignVCenter
               text: root.detail ? root.detail.title : ""
@@ -828,6 +973,13 @@ Panel {
               font.bold: true
               font.strikeout: todo.isDone(root.detail)
               wrapMode: Text.Wrap
+
+              MouseArea {
+                anchors.fill: parent
+                enabled: root.titleEditable
+                cursorShape: Qt.IBeamCursor
+                onClicked: root.editTitle()
+              }
             }
             PanelActionButton {
               iconText: root.detail && root.detail.important ? root.iconStar : root.iconStarOff

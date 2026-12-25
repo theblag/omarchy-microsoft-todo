@@ -2,7 +2,7 @@
 
 Your Microsoft To Do tasks in the Omarchy bar. A badge shows what's due today
 or overdue, and the panel lets you tick tasks off, star them, add new ones and
-switch between lists.
+switch between lists. You can also make new lists and rename lists and tasks.
 
 Works with personal Microsoft accounts and work or school accounts.
 
@@ -73,7 +73,13 @@ or delete `~/.local/state/mstodo/`.
   (starred) and **Planned** (has a due date). Microsoft doesn't let apps read
   *My Day*, so Today is the closest match. Tasks added from a smart view go to
   your default list, like in the To Do apps.
-- **Click a task** to open its details: due date, reminder and delete. Quick
+- **Make a list** with **New list…** at the bottom of the dropdown: type a name
+  and press Enter. The panel switches to it.
+- **Rename a list** with the pencil next to the dropdown. Smart views and
+  Microsoft's own lists (your default list, Flagged emails) have no pencil.
+- **Rename a task** by clicking its title in its details. Enter saves, Esc
+  cancels.
+- **Click a task** to open its details: name, due date, reminder and delete. Quick
   picks (Today, Tomorrow, Next week, Later today) or a calendar.
 - Tick the circle to finish a task; tick it again within a second or two to undo.
 - **Completed** tasks sit under the open ones in each list, newest first. The
@@ -135,6 +141,8 @@ bin/mstodo tasks
 bin/mstodo add --list <list-id> --title "Buy milk" --due 2026-12-01 --reminder 2026-11-30T18:00
 bin/mstodo update --list <list-id> --task <task-id> --due none
 bin/mstodo delete --list <list-id> --task <task-id>
+bin/mstodo add-list --name "Travel"
+bin/mstodo rename-list --list <list-id> --name "Holidays"
 ```
 
 Dates and times are in your local time zone.

@@ -12,6 +12,8 @@ in", 1 anything else (with {"error": ..., "message": ...} on stdout).
   mstodo login                      device code sign-in (JSON lines, or text on a tty)
   mstodo logout
   mstodo lists
+  mstodo add-list --name N
+  mstodo rename-list --list ID --name N
   mstodo tasks [--list ID] [--completed N]
                                     open tasks in a list or smart view (remembered), and
                                     the N most recently completed tasks of a list (default 5)
@@ -87,6 +89,7 @@ TIMEOUT = 20
 MAX_RESPONSE = 4 * 1024 * 1024
 MAX_PAGES = 5
 MAX_TITLE = 400
+MAX_LIST_NAME = 120
 DEFAULT_COMPLETED = 5
 MAX_COMPLETED = 400
 ID_RE = re.compile(r"^[A-Za-z0-9_\-=+/]{1,512}$")
@@ -252,7 +255,9 @@ def _graph(method, path, body=None):
                 _expire_access_token()
                 continue
             # Throttled or briefly unavailable: wait as asked (capped) and retry.
-            if status in (429, 503, 504) and attempt < 3:
+            # A POST may have gone through despite a 503 or 504, and sending it
+            # again would make a second list or task, so only a 429 retries it.
+            if status in ((429,) if method == "POST" else (429, 503, 504)) and attempt < 3:
                 attempt += 1
                 time.sleep(min(retry_after or 2 * attempt, 10))
                 continue
@@ -411,6 +416,11 @@ def _clean(text, limit=MAX_TITLE):
     return text[:limit]
 
 
+def _is_cut(text, limit):
+    """Whether _clean shortens this text; renaming it would lose the rest."""
+    return len(_clean(text, None)) > limit
+
+
 def _check_id(value, what):
     if not ID_RE.match(value or ""):
         raise Fail("bad_input", f"Invalid {what} id.")
@@ -428,17 +438,19 @@ def _paged(path):
     return items
 
 
+def _list(lst):
+    return {
+        "id": lst["id"],
+        "name": _clean(lst.get("displayName"), MAX_LIST_NAME) or "Untitled",
+        "default": lst.get("wellknownListName") == "defaultList",
+        # Microsoft's own lists (the default one, Flagged emails) keep their names.
+        "builtin": (lst.get("wellknownListName") or "none") != "none",
+        "cut": _is_cut(lst.get("displayName"), MAX_LIST_NAME),
+    }
+
+
 def _lists():
-    out = []
-    for lst in _paged("/me/todo/lists?$top=100"):
-        if not ID_RE.match(lst.get("id") or ""):
-            continue
-        out.append({
-            "id": lst["id"],
-            "name": _clean(lst.get("displayName"), 120) or "Untitled",
-            "default": lst.get("wellknownListName") == "defaultList",
-        })
-    return out
+    return [_list(l) for l in _paged("/me/todo/lists?$top=100") if ID_RE.match(l.get("id") or "")]
 
 
 def _from_graph(value):
@@ -506,6 +518,7 @@ def _task(t):
     return {
         "id": t["id"],
         "title": _clean(t.get("title")) or "Untitled",
+        "cut": _is_cut(t.get("title"), MAX_TITLE),
         "important": t.get("importance") == "high",
         "due": due.strftime("%Y-%m-%d") if due else None,
         "reminder": reminder.strftime("%Y-%m-%dT%H:%M") if reminder else None,
@@ -523,6 +536,28 @@ def _completed_date(t):
 
 def cmd_lists(_args):
     _emit({"lists": _lists()})
+
+
+def _list_body(args):
+    name = _clean(args.name, MAX_LIST_NAME)
+    if not name:
+        raise Fail("bad_input", "A list needs a name.")
+    return {"displayName": name}
+
+
+def _emit_list(data):
+    if not isinstance(data, dict) or not ID_RE.match(data.get("id") or ""):
+        raise Fail("graph", "Microsoft sent an unexpected answer.")
+    _emit({"list": _list(data)})
+
+
+def cmd_add_list(args):
+    _emit_list(_graph("POST", "/me/todo/lists", _list_body(args)))
+
+
+def cmd_rename_list(args):
+    path = f"/me/todo/lists/{_check_id(args.list, 'list')}"
+    _emit_list(_graph("PATCH", path, _list_body(args)))
 
 
 def _open_tasks(lst):
@@ -610,9 +645,18 @@ def cmd_remind(args):
 
 def cmd_tasks(args):
     lists = _lists()
-    views = SMART + lists
     prefs = _read_json(PREFS_PATH) or {}
     wanted = args.list or prefs.get("list")
+    if wanted and not any(v["id"] == wanted for v in SMART + lists):
+        # A list made moments ago may not be in the overview yet: ask for it.
+        try:
+            found = _graph("GET", f"/me/todo/lists/{_check_id(wanted, 'list')}")
+            if isinstance(found, dict) and found.get("id") == wanted:
+                lists.append(_list(found))
+        except Fail as e:
+            if e.code not in ("graph", "bad_input"):
+                raise
+    views = SMART + lists
     chosen = next((v for v in views if v["id"] == wanted), None) \
         or next((l for l in lists if l["default"]), None) \
         or (lists[0] if lists else None)
@@ -712,6 +756,15 @@ def main():
     sub.add_parser("login").set_defaults(func=cmd_login)
     sub.add_parser("logout").set_defaults(func=cmd_logout)
     sub.add_parser("lists").set_defaults(func=cmd_lists)
+
+    s = sub.add_parser("add-list")
+    s.add_argument("--name", required=True)
+    s.set_defaults(func=cmd_add_list)
+
+    s = sub.add_parser("rename-list")
+    s.add_argument("--list", required=True)
+    s.add_argument("--name", required=True)
+    s.set_defaults(func=cmd_rename_list)
 
     sub.add_parser("remind").set_defaults(func=cmd_remind)
 
