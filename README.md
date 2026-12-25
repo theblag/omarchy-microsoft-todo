@@ -6,6 +6,9 @@ switch between lists. You can also make new lists and rename lists and tasks.
 
 Works with personal Microsoft accounts and work or school accounts.
 
+This is an independent community project. It is not affiliated with, endorsed
+by or supported by Microsoft.
+
 ## Install
 
 1. **Add the plugin.** In a terminal, run:
@@ -118,10 +121,13 @@ In `~/.config/omarchy/shell.json`, on the widget's entry:
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `badge` | `"due"` | `due` counts tasks due today or overdue, `all` counts open tasks, `none` hides the badge |
-| `interval` | `300` | Seconds between background checks. `0` turns them off; tasks then load only when you open the panel |
+| `interval` | `300` | Seconds between background refreshes of the list and badge. `0` turns them off; the list then loads only when you open the panel. Reminder checks are separate and keep running |
 
-With the default settings the widget contacts Microsoft Graph every 5 minutes
-while you're signed in, so the badge stays current.
+While you're signed in, the widget contacts Microsoft Graph in the background:
+
+- **About once a minute** to check for due reminders, so it can show a desktop
+  notification. The `interval` setting doesn't change this; signing out stops it.
+- **Every 5 minutes** by default to refresh the list and badge (`interval`).
 
 ## Privacy
 
