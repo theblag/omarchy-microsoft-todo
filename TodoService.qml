@@ -21,6 +21,8 @@ Item {
   property var lists: []
   property var currentList: null
   property var tasks: []
+  // Whether there are more open tasks than the backend hands over.
+  property bool tasksMore: false
   // The most recently completed tasks of a real list (none in smart views).
   property var completed: []
   property bool completedMore: false
@@ -156,6 +158,7 @@ Item {
     currentList = data.list || null
     today = String(data.today || "")
     tasks = Array.isArray(data.tasks) ? data.tasks : []
+    tasksMore = data.tasksMore === true
     completed = Array.isArray(data.completed) ? data.completed : []
     completedMore = data.completedMore === true
     if (listChanged) {
@@ -188,6 +191,7 @@ Item {
     lists = []
     currentList = null
     tasks = []
+    tasksMore = false
     completed = []
     completedMore = false
     completedLimit = completedPage

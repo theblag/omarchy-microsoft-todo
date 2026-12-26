@@ -66,6 +66,7 @@
   "empty.important": "No important tasks. Star a task to add it here.",
   "empty.planned": "No tasks with a due date",
   "add.placeholderIn": "Add a task to %1",
+  "list.truncated": "There are more tasks than can be shown here. Open Microsoft To Do to see them all.",
   "list.new": "New list…",
   "list.newPlaceholder": "Name the new list, then press Enter",
   "list.renamePlaceholder": "New name for this list",

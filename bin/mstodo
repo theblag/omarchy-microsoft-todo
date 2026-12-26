@@ -38,6 +38,7 @@ import json
 import os
 import random
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -94,6 +95,11 @@ USER_FILES = (TOKEN_PATH, PREFS_PATH, SNAPSHOT_PATH, EDITED_PATH, NOTIFIED_PATH,
 TIMEOUT = 20
 MAX_RESPONSE = 4 * 1024 * 1024
 MAX_PAGES = 5
+# Across all lists together, so a huge account can't exhaust memory: open tasks
+# read, tasks handed to the panel, and the size of one answer to it.
+MAX_TASKS = 2000
+MAX_SHOWN = 500
+MAX_OUTPUT = 8 * 1024 * 1024
 MAX_TITLE = 400
 MAX_LIST_NAME = 120
 DEFAULT_COMPLETED = 5
@@ -171,9 +177,31 @@ def _forget_session_locked():
         leftover.unlink(missing_ok=True)
 
 
+# The sign-in this process started under. Each sign-in gets its own id, and what
+# was read under one is never saved, shown or reused under another.
+_session = None
+
+
+def _begin_session():
+    global _session
+    _session = (_read_json(TOKEN_PATH) or {}).get("session")
+
+
 def _signed_in_locked():
+    """Whether the sign-in this process started under is still the current one."""
     tok = _read_json(TOKEN_PATH)
-    return bool(tok and tok.get("refresh_token"))
+    return bool(tok and tok.get("refresh_token") and tok.get("session") == _session)
+
+
+def _read_cache(path):
+    """Cached task data, unless another sign-in left it."""
+    data = _read_json(path)
+    return data if data and data.get("session") == _session else None
+
+
+def _write_cache_locked(path, data):
+    if _signed_in_locked():
+        _write_private(path, {**data, "session": _session})
 
 
 def _mark_edit():
@@ -275,7 +303,8 @@ def _graph(method, path, body=None):
         raise Fail("throttled", "Microsoft is limiting requests right now. Try again in a minute.")
     if status == 401:
         with _locked():
-            _forget_session_locked()
+            if _signed_in_locked():  # not another account's newer sign-in
+                _forget_session_locked()
         raise not_signed_in("Your Microsoft session expired. Sign in again.")
     if status >= 400:
         err = (data or {}).get("error", {}) if isinstance(data, dict) else {}
@@ -309,6 +338,7 @@ def _store_tokens(result, previous=None):
         "refresh_token": result.get("refresh_token") or previous.get("refresh_token"),
         "expires_at": int(time.time()) + int(result.get("expires_in", 3600)),
         "account": account,
+        "session": previous.get("session") if previous else secrets.token_hex(8),
     }
     _write_private(TOKEN_PATH, tok)
     return tok
@@ -327,6 +357,8 @@ def access_token():
         tok = _read_json(TOKEN_PATH)
         if not tok or not tok.get("refresh_token"):
             raise not_signed_in()
+        if tok.get("session") != _session:
+            raise Fail("account_changed", "The signed-in account changed. Try again.")
         if tok.get("expires_at", 0) - 120 > time.time():
             return tok["access_token"]
         status, result = _http("POST", f"{LOGIN}/token", form={
@@ -354,7 +386,10 @@ def _web_url(account):
 
 
 def _emit(obj):
-    print(json.dumps(obj), flush=True)
+    text = json.dumps(obj)
+    if len(text) > MAX_OUTPUT:
+        raise Fail("too_large", "There are too many tasks to show here.")
+    print(text, flush=True)
 
 
 def cmd_login(_args):
@@ -382,9 +417,10 @@ def cmd_login(_args):
             with _locked():
                 before = (_read_json(TOKEN_PATH) or {}).get("account") or {}
                 account = _store_tokens(result)["account"]
-                if before.get("username") != account.get("username"):
-                    for path in (PREFS_PATH, SNAPSHOT_PATH, EDITED_PATH):
-                        path.unlink(missing_ok=True)
+                if before != account:
+                    for path in USER_FILES:
+                        if path != TOKEN_PATH:
+                            path.unlink(missing_ok=True)
             if tty:
                 print(f"Signed in as {account.get('username')}")
             else:
@@ -433,15 +469,20 @@ def _check_id(value, what):
     return urllib.parse.quote(value, safe="")
 
 
-def _paged(path):
-    items, url = [], path
+def _pages(path):
+    """Yield (items, whether there are more) for up to MAX_PAGES pages."""
+    url = path
     for _ in range(MAX_PAGES):
         data = _graph("GET", url) or {}
-        items.extend(data.get("value") or [])
         url = data.get("@odata.nextLink")
-        if not url or not url.startswith(GRAPH + "/"):
+        more = bool(url and url.startswith(GRAPH + "/"))
+        yield data.get("value") or [], more
+        if not more:
             break
-    return items
+
+
+def _paged(path):
+    return [item for items, _ in _pages(path) for item in items]
 
 
 def _list(lst):
@@ -567,15 +608,17 @@ def cmd_rename_list(args):
 
 
 def _open_tasks(lst):
+    """A list's open tasks, and whether there are more than were read."""
     path = (f"/me/todo/lists/{_check_id(lst['id'], 'list')}/tasks"
             "?$top=100&$filter=" + urllib.parse.quote("status ne 'completed'"))
-    out = []
-    for t in _paged(path):
-        if ID_RE.match(t.get("id") or ""):
-            task = _task(t)
-            task["listId"], task["listName"] = lst["id"], lst["name"]
-            out.append(task)
-    return out
+    out, more = [], False
+    for items, more in _pages(path):
+        for t in items:
+            if ID_RE.match(t.get("id") or ""):
+                task = _task(t)
+                task["listId"], task["listName"] = lst["id"], lst["name"]
+                out.append(task)
+    return out, more
 
 
 def _completed_tasks(lst, limit):
@@ -598,65 +641,77 @@ def _completed_tasks(lst, limit):
 
 
 def _all_open_tasks(lists, fresh):
+    """Open tasks from every list, up to MAX_TASKS, and whether there are more."""
     ids = [l["id"] for l in lists]
-    snap = _read_json(SNAPSHOT_PATH)
+    snap = _read_cache(SNAPSHOT_PATH)
     if (not fresh and snap and snap.get("lists") == ids
             and snap.get("at", 0) > _last_edit()
             and 0 <= time.time() - snap.get("at", 0) < SNAPSHOT_TTL):
-        return snap.get("tasks") or []
+        return snap.get("tasks") or [], bool(snap.get("more"))
     started = time.time()
     access_token()  # refresh once up front, not in every thread
+    tasks, more = [], False
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-        tasks = [t for chunk in pool.map(_open_tasks, lists) for t in chunk]
+        # Three lists at a time, in order, so reading stops at the limit and
+        # always stops at the same task.
+        for i in range(0, len(lists), 3):
+            if len(tasks) >= MAX_TASKS:
+                more = True
+                break
+            for chunk, cut in pool.map(_open_tasks, lists[i:i + 3]):
+                tasks += chunk
+                more = more or cut
+    more = more or len(tasks) > MAX_TASKS
+    del tasks[MAX_TASKS:]
     with _locked():
-        if _signed_in_locked() and _last_edit() < started:
-            _write_private(SNAPSHOT_PATH, {"at": started, "lists": ids, "tasks": tasks})
-    return tasks
+        if _last_edit() < started:
+            _write_cache_locked(SNAPSHOT_PATH, {"at": started, "lists": ids, "tasks": tasks, "more": more})
+    return tasks, more
 
 
 def _smart_tasks(view, lists, today, fresh):
-    tasks = _all_open_tasks(lists, fresh)
+    tasks, more = _all_open_tasks(lists, fresh)
     if view == "smart:important":
-        return [t for t in tasks if t["important"]]
+        return [t for t in tasks if t["important"]], more
     if view == "smart:planned":
-        return [t for t in tasks if t["due"]]
-    return [t for t in tasks if t["due"] and t["due"] <= today]
+        return [t for t in tasks if t["due"]], more
+    return [t for t in tasks if t["due"] and t["due"] <= today], more
 
 
 def _reminder(task):
     return {"id": task["id"], "title": task["title"], "reminder": task["reminder"]}
 
 
-def _sync_reminders(saved):
+def _sync_reminders():
     """Re-read reminders from every list; the saved copy if that isn't possible."""
+    saved = _read_cache(REMINDERS_PATH)
     started = time.time()
     try:
-        tasks = [_reminder(t) for t in _all_open_tasks(_lists(), False) if t["reminder"]]
+        tasks = [_reminder(t) for t in _all_open_tasks(_lists(), False)[0] if t["reminder"]]
     except Fail as e:
-        if e.exit_code == 2 or not saved:
+        if e.exit_code == 2 or e.code == "account_changed" or not saved:
             raise
         return saved["tasks"]  # offline: reminders still go off
     with _locked():
         # An edit that landed meanwhile may be missing from what was read: keep
         # the copy that edit updated, and read again next time.
         if _last_edit() >= started:
-            newer = _read_json(REMINDERS_PATH)
+            newer = _read_cache(REMINDERS_PATH)
             return newer["tasks"] if newer else tasks
-        if _signed_in_locked():
-            _write_private(REMINDERS_PATH, {"at": started, "tasks": tasks})
+        _write_cache_locked(REMINDERS_PATH, {"at": started, "tasks": tasks})
     return tasks
 
 
 def _save_reminder(task_id, task=None):
     """Carry an edit made here into the saved copy (no task: it was deleted)."""
     with _locked():
-        saved = _read_json(REMINDERS_PATH)
+        saved = _read_cache(REMINDERS_PATH)
         if not saved:
             return
         tasks = [t for t in saved["tasks"] if t["id"] != task_id]
         if task and task["reminder"] and task["completed"] is None:
             tasks.append(_reminder(task))
-        _write_private(REMINDERS_PATH, {**saved, "tasks": tasks})
+        _write_cache_locked(REMINDERS_PATH, {**saved, "tasks": tasks[-MAX_TASKS:]})
 
 
 def _notify_due(tasks):
@@ -673,8 +728,9 @@ def _notify_due(tasks):
             seen[key] = r
     seen = {k: v for k, v in seen.items() if v >= oldest}
     with _locked():
-        if _signed_in_locked():
-            _write_private(NOTIFIED_PATH, seen)
+        if not _signed_in_locked():
+            return 0  # signed out or switched account meanwhile: not theirs to see
+        _write_private(NOTIFIED_PATH, seen)
     for t in fired:
         try:
             subprocess.run(["notify-send", "-a", "Microsoft To Do", "-u", "normal",
@@ -687,7 +743,7 @@ def _notify_due(tasks):
 
 def cmd_remind(args):
     """Notify about due reminders, syncing them every few minutes."""
-    saved = _read_json(REMINDERS_PATH)
+    saved = _read_cache(REMINDERS_PATH)
     age = time.time() - saved["at"] if saved else -1
     count = 0
     # A recent copy is good enough to notify from right away. An old one (the
@@ -699,7 +755,7 @@ def cmd_remind(args):
             return
         # Checks run on the minute everywhere; don't all sync at that second.
         time.sleep(random.uniform(1, 20))
-    count += _notify_due(_sync_reminders(_read_json(REMINDERS_PATH)))
+    count += _notify_due(_sync_reminders())
     _emit({"notified": count})
 
 
@@ -726,16 +782,16 @@ def cmd_tasks(args):
                 _write_private(PREFS_PATH, {**prefs, "list": chosen["id"]})
 
     today = dt.date.today().isoformat()
-    tasks, completed, more = [], [], False
+    tasks, tasks_more, completed, more = [], False, [], False
     if chosen and chosen.get("smart"):
-        tasks = _smart_tasks(chosen["id"], lists, today, args.fresh)
+        tasks, tasks_more = _smart_tasks(chosen["id"], lists, today, args.fresh)
     elif chosen:
         limit = max(0, min(MAX_COMPLETED, args.completed))
         access_token()  # refresh once up front, not in both threads
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             open_job = pool.submit(_open_tasks, chosen)
             done_job = pool.submit(_completed_tasks, chosen, limit)
-            tasks = open_job.result()
+            tasks, tasks_more = open_job.result()
             completed, more = done_job.result()
         for t in completed:
             t["listId"], t["listName"] = chosen["id"], chosen["name"]
@@ -743,6 +799,7 @@ def cmd_tasks(args):
     # Dated tasks first (soonest first), then important, then newest.
     tasks.sort(key=lambda t: t["created"], reverse=True)
     tasks.sort(key=lambda t: (t["due"] is None, t["due"] or "", not t["important"]))
+    due_count = sum(1 for t in tasks if t["due"] and t["due"] <= today)
     account = _account()
     _emit({
         "account": account,
@@ -750,10 +807,11 @@ def cmd_tasks(args):
         "today": today,
         "lists": views,
         "list": chosen,
-        "tasks": tasks,
+        "tasks": tasks[:MAX_SHOWN],
+        "tasksMore": tasks_more or len(tasks) > MAX_SHOWN,
         "completed": completed,
         "completedMore": more,
-        "dueCount": sum(1 for t in tasks if t["due"] and t["due"] <= today),
+        "dueCount": due_count,
     })
 
 
@@ -875,6 +933,7 @@ def main():
         s.set_defaults(func=func)
 
     args = p.parse_args()
+    _begin_session()
     try:
         args.func(args)
     except Fail as e:

@@ -812,6 +812,19 @@ Panel {
             }
           }
 
+          Text {
+            visible: taskColumn.visible && todo.tasksMore
+            opacity: root.bodyOpacity
+            width: parent.width
+            horizontalAlignment: Text.AlignHCenter
+            text: strings.t("list.truncated")
+            textFormat: Text.PlainText
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.WordWrap
+          }
+
           // ---------------------------------------------- completed
 
           CursorSurface {

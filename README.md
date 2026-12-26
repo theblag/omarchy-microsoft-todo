@@ -105,6 +105,9 @@ or delete `~/.local/state/mstodo/`.
   five most recent load with the list; **Show more** loads 20 more at a time.
   Click the Completed header to fold the section away, or untick a completed
   task to reopen it. Smart views show only open tasks.
+- **Very large accounts:** the panel shows up to 500 tasks at a time, and smart
+  views and reminders cover the first 2,000 open tasks across your lists. The
+  panel says so when there are more.
 
 | Key | In the list | In a task's details |
 | --- | --- | --- |
